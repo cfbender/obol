@@ -248,6 +248,8 @@ test "http api serves json endpoints and enforces origin and method guards" {
             assert bad_origin.status == 403
             let cross_site = http.call(.Get, "/api/v1/accounts", "Sec-Fetch-Site: cross-site\r\n")
             assert cross_site.status == 403
+            let cross_site_nav = http.call(.Get, "/plan", "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\n")
+            assert cross_site_nav.status != 403
             let wrong_method = http.call(.Post, "/api/v1/accounts")
             assert wrong_method.status == 405
             let missing = http.call(.Get, "/api/v1/does-not-exist")
@@ -571,5 +573,130 @@ test "paypal csv import is idempotent and skips pending or non-usd rows" {
     let acc = list_accounts(mut db)?
     assert acc.accounts.len() == 1
     assert acc.accounts[0].current_balance_cents == 23500
+    }
+}
+
+test "budgets compute rollover across months and honor transaction splits" {
+    provide { std.sys.Host } {
+    let now_s: i64 = 1798502400 // 2026-12-29
+    let db = open_memory_db(now_s)?
+    defer db.close()
+
+    let _ = db.exec("INSERT INTO accounts (name, type, created_at) VALUES ('Chase', 'credit', 1)")?
+    let aid = db.last_insert_rowid()
+    let _ = db.exec("INSERT INTO categories (group_name, name, kind, rollover_enabled, sort_order) VALUES ('Food', 'Groceries', 'expense', 1, 1)")?
+    let groc_id = db.last_insert_rowid()
+    let _ = db.exec("INSERT INTO categories (group_name, name, kind, rollover_enabled, sort_order) VALUES ('Home', 'Household', 'expense', 0, 2)")?
+    let home_id = db.last_insert_rowid()
+
+    // Nov budget: $500 planned for Groceries, spent $380 -> $120 rolls into Dec
+    let _ = upsert_budget(mut db, "2026-11", groc_id, BudgetUpsert { planned_cents: 50000 })?
+    let _ = db.exec_params(
+        "INSERT INTO transactions (account_id, date, amount_cents, merchant_name, raw_description, category_id, import_source, created_at, updated_at) VALUES (?, '2026-11-12', -38000, 'Whole Foods', 'WF', ?, 'manual', 1, 1)",
+        [bsqlite.OwnedVal.Int(aid), bsqlite.OwnedVal.Int(groc_id)],
+    )?
+
+    // Dec budget: $500 planned for Groceries (+$120 rollover = $620 available), $200 for Household
+    let _ = upsert_budget(mut db, "2026-12", groc_id, BudgetUpsert { planned_cents: 50000 })?
+    let _ = upsert_budget(mut db, "2026-12", home_id, BudgetUpsert { planned_cents: 20000 })?
+
+    // One split Target purchase in Dec: -$160 split into -$100 Groceries + -$60 Household
+    let _ = db.exec_params(
+        "INSERT INTO transactions (account_id, date, amount_cents, merchant_name, raw_description, category_id, import_source, created_at, updated_at) VALUES (?, '2026-12-14', -16000, 'Target', 'TARGET', ?, 'manual', 1, 1)",
+        [bsqlite.OwnedVal.Int(aid), bsqlite.OwnedVal.Int(groc_id)],
+    )?
+    let target_id = db.last_insert_rowid()
+    let _ = replace_transaction_splits(mut db, target_id, SplitsUpdate {
+        splits: [
+            SplitInput { category_id: groc_id, amount_cents: -10000, notes: "food" },
+            SplitInput { category_id: home_id, amount_cents: -6000, notes: "supplies" },
+        ],
+    }, now_s)?
+
+    let dec = get_budget_month(mut db, "2026-12", now_s)?
+    assert dec.month == "2026-12"
+    assert dec.total_planned_cents == 70000
+    assert dec.total_rollover_cents == 12000
+    assert dec.total_available_cents == 82000
+    assert dec.total_actual_cents == 16000
+    assert dec.total_remaining_cents == 66000
+    let saw_groc = false
+    let saw_home = false
+    for row in dec.items {
+        if row.category_id == groc_id {
+            assert row.rollover_cents == 12000
+            assert row.actual_cents == 10000
+            assert row.remaining_cents == 52000
+            saw_groc = true
+        }
+        if row.category_id == home_id {
+            assert row.rollover_cents == 0
+            assert row.actual_cents == 6000
+            assert row.remaining_cents == 14000
+            saw_home = true
+        }
+    }
+    assert saw_groc && saw_home
+    }
+}
+
+test "recurring detection 30-day forecast and holdings upsert compute totals accurately" {
+    provide { std.sys.Host } {
+    let now_s: i64 = 1798502400 // 2026-12-29
+    let db = open_memory_db(now_s)?
+    defer db.close()
+
+    let _ = db.exec("INSERT INTO accounts (name, type, created_at) VALUES ('Ally Checking', 'checking', 1)")?
+    let chk_id = db.last_insert_rowid()
+    let _ = db.exec("INSERT INTO accounts (name, type, created_at) VALUES ('Schwab Brokerage', 'investment', 1)")?
+    let brk_id = db.last_insert_rowid()
+
+    // Two monthly rent charges (Nov 1, Dec 1) -> auto-detects monthly item due Jan 1 (inside 30d forecast from Dec 29!)
+    let _ = db.exec_params(
+        "INSERT INTO transactions (account_id, date, amount_cents, merchant_name, raw_description, import_source, created_at, updated_at) VALUES (?, '2026-11-01', -240000, 'Avalon Rent', 'AVALON', 'manual', 1, 1)",
+        [bsqlite.OwnedVal.Int(chk_id)],
+    )?
+    let _ = db.exec_params(
+        "INSERT INTO transactions (account_id, date, amount_cents, merchant_name, raw_description, import_source, created_at, updated_at) VALUES (?, '2026-12-01', -240000, 'Avalon Rent', 'AVALON', 'manual', 1, 1)",
+        [bsqlite.OwnedVal.Int(chk_id)],
+    )?
+
+    let det = detect_recurring_candidates(mut db)?
+    assert det == 1
+
+    // Add biweekly paycheck starting Jan 5 -> 2 occurrences within 30d of Dec 29 (Jan 5 and Jan 19)
+    let pay = create_recurring(mut db, RecurringCreate {
+        name: "Paycheck",
+        expected_cents: 320000,
+        cadence: "biweekly",
+        next_due_date: "2027-01-05",
+    })?
+    assert pay.id > 0
+
+    let rec = list_recurring(mut db, now_s)?
+    assert rec.items.len() == 2
+    assert rec.upcoming_income_cents == 640000
+    assert rec.upcoming_bills_cents == -240000
+    assert rec.upcoming_net_cents == 400000
+
+    // Holdings upsert computes value_cents from fractional quantity_micros * price_cents and gain vs cost basis
+    let h = upsert_holding(mut db, HoldingUpsert {
+        account_id: brk_id,
+        symbol: "vti",
+        name: "Vanguard Total Stock Market ETF",
+        asset_class: "US Equity",
+        quantity_micros: 150000000, // 150.000000 shares
+        price_cents: 29000,         // $290.00
+        cost_basis_cents: .Some(3600000),
+    }, now_s)?
+    assert h.symbol == "VTI"
+    assert h.value_cents == 4350000
+    assert h.gain_cents is .Some(750000)
+
+    let all_h = list_holdings(mut db)?
+    assert all_h.total_value_cents == 4350000
+    assert all_h.total_gain_cents == 750000
+    assert delete_holding(mut db, h.id)?
+    assert list_holdings(mut db)?.holdings.is_empty()
     }
 }

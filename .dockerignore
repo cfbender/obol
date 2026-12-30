@@ -1,0 +1,11 @@
+.git
+.amp
+.blood
+.DS_Store
+/obol
+/native/obol
+/wasm/dist
+*.db
+*.db-wal
+*.db-shm
+deploy/

@@ -60,7 +60,11 @@ function patch(parent, next) {
       }
       patch(node, fresh);
       if (node instanceof HTMLInputElement && node !== document.activeElement) {
-        node.value = fresh.value;
+        if (node.type === 'checkbox') {
+          node.checked = fresh.checked;
+        } else {
+          node.value = fresh.value;
+        }
       } else if (node instanceof HTMLSelectElement && node !== document.activeElement) {
         node.value = fresh.value;
       }
@@ -192,6 +196,7 @@ root.addEventListener('change', (e) => {
     value: el.value,
     tx_id: Number(el.dataset.tx || 0),
     index: Number(el.dataset.index || 0),
+    flag: el.type === 'checkbox' ? el.checked : (el.dataset.flag === 'true'),
   });
 });
 

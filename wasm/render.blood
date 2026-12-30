@@ -111,10 +111,12 @@ priv fn render_nav(s: AppState) -> str {
     let ov_cls = if s.route == "/" { "nav-btn active" } else { "nav-btn" }
     let ac_cls = if s.route == "/accounts" { "nav-btn active" } else { "nav-btn" }
     let tx_cls = if s.route == "/transactions" { "nav-btn active" } else { "nav-btn" }
+    let pl_cls = if s.route == "/plan" { "nav-btn active" } else { "nav-btn" }
     let sy_cls = if s.route == "/sync" { "nav-btn active" } else { "nav-btn" }
     let ov_cur = if s.route == "/" { " aria-current=\"page\"" } else { "" }
     let ac_cur = if s.route == "/accounts" { " aria-current=\"page\"" } else { "" }
     let tx_cur = if s.route == "/transactions" { " aria-current=\"page\"" } else { "" }
+    let pl_cur = if s.route == "/plan" { " aria-current=\"page\"" } else { "" }
     let sy_cur = if s.route == "/sync" { " aria-current=\"page\"" } else { "" }
 
     let out = "<header class=\"topbar\"><div class=\"topbar-inner\"><div class=\"topbar-left\">"
@@ -127,6 +129,7 @@ priv fn render_nav(s: AppState) -> str {
         out.push(" <span class=\"nav-count num\" aria-label=\"$rev_count need review\">$rev_count</span>")
     }
     out.push("</a>")
+    out.push("<a href=\"/plan\" class=\"$pl_cls\" data-nav=\"/plan\"$pl_cur>Plan</a>")
     out.push("<a href=\"/sync\" class=\"$sy_cls\" data-nav=\"/sync\"$sy_cur>Sync")
     if reauth_count > 0 {
         out.push(" <span class=\"nav-count num\" aria-label=\"$reauth_count connection alerts\">$reauth_count</span>")
@@ -336,6 +339,72 @@ priv fn render_accounts(s: AppState) -> str {
         out.push(render_account_group(s.accounts.accounts, g))
     }
     out.push("</div>")
+    out.push(render_holdings_section(s))
+    out
+}
+
+priv fn render_holdings_section(s: AppState) -> str {
+    let out = "<section class=\"ledger-section\" aria-label=\"Investment holdings\"><div class=\"section-head\"><h2 class=\"section-title\">Investment holdings</h2>"
+    if !s.holdings.holdings.is_empty() {
+        let gain_part = if s.holdings.total_cost_basis_cents > 0 {
+            " · Gain ${format_usd_signed(s.holdings.total_gain_cents)}"
+        } else {
+            ""
+        }
+        out.push("<span class=\"section-meta num\">Total ${escape_html(format_usd(s.holdings.total_value_cents))}${escape_html(gain_part)}</span>")
+    } else {
+        out.push("<span class=\"section-meta\">Brokerage, retirement, and HSA positions</span>")
+    }
+    out.push("</div>")
+
+    if !s.holding_draft.error.is_empty() {
+        out.push("<div class=\"editor-err\" role=\"alert\">${escape_html(s.holding_draft.error)}</div>")
+    }
+    out.push("<div class=\"holding-form\">")
+    out.push("<label class=\"field\"><span>Account</span><select class=\"filter-select\" data-change=\"hold_account\"><option value=\"0\">Choose account</option>")
+    for a in s.accounts.accounts {
+        let sel = if a.id == s.holding_draft.account_id { " selected" } else { "" }
+        out.push("<option value=\"${a.id}\"$sel>${escape_html(a.display_name)}</option>")
+    }
+    out.push("</select></label>")
+    out.push("<label class=\"field\"><span>Ticker</span><input type=\"text\" data-input=\"hold_symbol\" value=\"${escape_html(s.holding_draft.symbol)}\" placeholder=\"VTI\"/></label>")
+    out.push("<label class=\"field\"><span>Security name</span><input type=\"text\" data-input=\"hold_name\" value=\"${escape_html(s.holding_draft.name)}\" placeholder=\"Total Stock Market\"/></label>")
+    out.push("<label class=\"field\"><span>Shares</span><input type=\"text\" inputmode=\"decimal\" class=\"num\" data-input=\"hold_shares\" value=\"${escape_html(s.holding_draft.shares_text)}\" placeholder=\"25.5\"/></label>")
+    out.push("<label class=\"field\"><span>Price</span><input type=\"text\" inputmode=\"decimal\" class=\"num\" data-input=\"hold_price\" value=\"${escape_html(s.holding_draft.price_text)}\" placeholder=\"280.00\"/></label>")
+    out.push("<label class=\"field\"><span>Cost basis</span><input type=\"text\" inputmode=\"decimal\" class=\"num\" data-input=\"hold_cost\" value=\"${escape_html(s.holding_draft.cost_text)}\" placeholder=\"Optional\"/></label>")
+    out.push("<div class=\"field-actions\"><button type=\"button\" class=\"btn-primary\" data-action=\"save_holding\">Save holding</button></div>")
+    out.push("</div>")
+
+    if !s.holdings_error.is_empty() {
+        out.push(render_error_block("Could not load holdings", s.holdings_error))
+    } else if s.holdings.holdings.is_empty() {
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">No holdings recorded yet. Add positions above to track brokerage, retirement, and HSA allocations alongside account balances.</div></div>")
+    } else {
+        out.push("<div class=\"table-wrap\"><table class=\"tx-table\"><thead><tr><th>Security</th><th class=\"acct-col\">Account</th><th class=\"num-col acct-col\">Shares</th><th class=\"num-col acct-col\">Price</th><th class=\"num-col\">Value</th><th class=\"num-col\">Gain</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
+        for h in s.holdings.holdings {
+            let gain_cell = if h.gain_cents is .Some(g) {
+                let gcls = if g > 0 { "tx-amt num pos" } else if g < 0 { "tx-amt num neg" } else { "tx-amt num" }
+                "<td class=\"$gcls\">${escape_html(format_usd_signed(g))}</td>"
+            } else {
+                "<td class=\"tx-amt num muted-cell\">&mdash;</td>"
+            }
+            out.push("<tr class=\"tx-row\" data-key=\"hold-${h.id}\">")
+            out.push("<td class=\"tx-merchant\"><div class=\"merchant-main\">${escape_html(h.symbol)}</div>")
+            if !h.name.is_empty() {
+                out.push("<div class=\"merchant-note\">${escape_html(h.name)}</div>")
+            }
+            out.push("</td>")
+            out.push("<td class=\"tx-acct\">${escape_html(h.account_name)}</td>")
+            out.push("<td class=\"tx-amt num tx-acct\">${escape_html(format_shares(h.quantity_micros))}</td>")
+            out.push("<td class=\"tx-amt num tx-acct\">${escape_html(format_usd(h.price_cents))}</td>")
+            out.push("<td class=\"tx-amt num\">${escape_html(format_usd(h.value_cents))}</td>")
+            out.push(gain_cell)
+            out.push("<td class=\"tx-actions\"><button type=\"button\" class=\"btn-subtle\" data-action=\"delete_holding\" data-tx=\"${h.id}\">Remove</button></td>")
+            out.push("</tr>")
+        }
+        out.push("</tbody></table></div>")
+    }
+    out.push("</section>")
     out
 }
 
@@ -639,6 +708,155 @@ priv fn render_sync_page(s: AppState) -> str {
     out
 }
 
+priv fn format_cadence_label(c: str) -> str {
+    if c == "weekly" { return "Weekly" }
+    if c == "biweekly" { return "Biweekly" }
+    if c == "yearly" { return "Yearly" }
+    "Monthly"
+}
+
+priv fn render_plan_page(s: AppState) -> str {
+    let out = render_reauth_banner(s)
+    let active_month = if !s.budgets.month.is_empty() { s.budgets.month.clone() } else { s.budget_month.clone() }
+    let month_lbl = if !active_month.is_empty() { format_short_month(active_month) } else { "Current month" }
+    let rem_cls = if s.budgets.total_remaining_cents < 0 { "folio-figure num neg" } else { "folio-figure num" }
+    let net_cls = if s.recurring.upcoming_net_cents < 0 { "folio-stat-val num neg" } else { "folio-stat-val num pos" }
+    let bills_mag = if s.recurring.upcoming_bills_cents < 0 { -s.recurring.upcoming_bills_cents } else { s.recurring.upcoming_bills_cents }
+
+    out.push("<section class=\"folio-head\" aria-label=\"Monthly budget summary\">")
+    out.push("<div><div class=\"folio-primary-label\">Remaining to spend</div>")
+    out.push("<h1 class=\"$rem_cls\">${escape_html(format_usd(s.budgets.total_remaining_cents))}</h1>")
+    out.push("<div class=\"month-nav\">")
+    out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"budget_prev_month\" aria-label=\"Previous month\">&larr;</button>")
+    out.push("<span class=\"month-label\">${escape_html(month_lbl)}</span>")
+    out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"budget_next_month\" aria-label=\"Next month\">&rarr;</button>")
+    out.push("</div></div>")
+
+    out.push("<div class=\"folio-figures\">")
+    out.push("<div><div class=\"folio-stat-label\">Available</div><div class=\"folio-stat-val num\">${escape_html(format_usd(s.budgets.total_available_cents))}</div>")
+    if s.budgets.total_rollover_cents != 0 {
+        out.push("<div class=\"folio-stat-sub num\"><span>Planned ${escape_html(format_usd(s.budgets.total_planned_cents))}</span><span>Rollover ${escape_html(format_usd_signed(s.budgets.total_rollover_cents))}</span></div>")
+    } else {
+        out.push("<div class=\"folio-stat-sub num\"><span>Planned ${escape_html(format_usd(s.budgets.total_planned_cents))}</span></div>")
+    }
+    out.push("</div>")
+    out.push("<div><div class=\"folio-stat-label\">Spent</div><div class=\"folio-stat-val num\">${escape_html(format_usd(s.budgets.total_actual_cents))}</div></div>")
+    out.push("<div><div class=\"folio-stat-label\">Next 30 days</div><div class=\"$net_cls\">${escape_html(format_usd_signed(s.recurring.upcoming_net_cents))}</div><div class=\"folio-stat-sub num\"><span>In ${escape_html(format_usd(s.recurring.upcoming_income_cents))}</span><span>Bills ${escape_html(format_usd(bills_mag))}</span></div></div>")
+    out.push("</div></section>")
+
+    // Category budgets table
+    out.push("<section class=\"ledger-section\" aria-label=\"Category budgets\"><div class=\"section-head\"><h2 class=\"section-title\">Category budgets</h2><span class=\"section-meta\">Edit planned amounts inline; rollover carries unused funds forward</span></div>")
+    if !s.budgets_error.is_empty() {
+        out.push(render_error_block("Could not load budgets", s.budgets_error))
+    } else if s.budgets.items.is_empty() {
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">No expense categories available yet. Import transactions to populate categories.</div></div>")
+    } else {
+        out.push("<div class=\"table-wrap\"><table class=\"tx-table budget-table\"><thead><tr><th>Category</th><th class=\"num-col\">Planned</th><th class=\"num-col acct-col\">Rollover</th><th class=\"num-col acct-col\">Spent</th><th class=\"num-col\">Remaining</th><th class=\"actions-col\">Carry</th></tr></thead><tbody>")
+        for row in s.budgets.items {
+            let is_income = row.kind == "income"
+            let pct: i64 = 0
+            let over = false
+            if is_income {
+                if row.planned_cents > 0 {
+                    let raw_pct = (row.actual_cents * 100) / row.planned_cents
+                    pct = if raw_pct > 100 { 100 } else if raw_pct > 0 { raw_pct } else { 0 }
+                } else if row.actual_cents > 0 {
+                    pct = 100
+                }
+            } else if row.available_cents > 0 {
+                let raw_pct = (row.actual_cents * 100) / row.available_cents
+                if raw_pct > 100 {
+                    pct = 100
+                    over = true
+                } else if raw_pct > 0 {
+                    pct = raw_pct
+                }
+            } else if row.actual_cents > 0 {
+                pct = 100
+                over = true
+            }
+            let fill_cls = if over { "budget-fill over" } else { "budget-fill" }
+            let r_cls = if row.remaining_cents < 0 { "tx-amt num neg" } else if row.remaining_cents > 0 { "tx-amt num pos" } else { "tx-amt num" }
+            let roll_txt = if !is_income && row.rollover_enabled { format_usd_signed(row.rollover_cents) } else { "—" }
+            let chk = if row.rollover_enabled { " checked" } else { "" }
+
+            out.push("<tr class=\"tx-row\" data-key=\"bud-${row.category_id}\">")
+            out.push("<td class=\"tx-merchant\"><div class=\"merchant-main\">${escape_html(row.category_name)}</div>")
+            if !row.group_name.is_empty() {
+                out.push("<div class=\"merchant-note\">${escape_html(row.group_name)}</div>")
+            }
+            out.push("<div class=\"budget-bar\" aria-hidden=\"true\"><div class=\"$fill_cls\" style=\"width:${pct}%\"></div></div></td>")
+            out.push("<td class=\"tx-amt\"><input type=\"text\" inputmode=\"decimal\" class=\"budget-input num\" data-change=\"set_budget_amount\" data-tx=\"${row.category_id}\" aria-label=\"Planned budget for ${escape_html(row.category_name)}\" value=\"${escape_html(format_input_dollars(row.planned_cents))}\"/></td>")
+            out.push("<td class=\"tx-amt num tx-acct\">${escape_html(roll_txt)}</td>")
+            out.push("<td class=\"tx-amt num tx-acct\">${escape_html(format_usd(row.actual_cents))}</td>")
+            out.push("<td class=\"$r_cls\">${escape_html(format_usd(row.remaining_cents))}</td>")
+            if is_income {
+                out.push("<td class=\"tx-actions muted-cell\">&mdash;</td>")
+            } else {
+                out.push("<td class=\"tx-actions\"><label class=\"rollover-toggle\"><input type=\"checkbox\" data-change=\"toggle_budget_rollover\" data-tx=\"${row.category_id}\"$chk aria-label=\"Rollover unused budget for ${escape_html(row.category_name)}\"/><span>Carry</span></label></td>")
+            }
+            out.push("</tr>")
+        }
+        out.push("</tbody></table></div>")
+    }
+    out.push("</section>")
+
+    // Recurring bills and 30-day forecast
+    out.push("<section class=\"ledger-section\" aria-label=\"Recurring bills and forecast\"><div class=\"section-head\"><h2 class=\"section-title\">Recurring bills and income</h2><button type=\"button\" class=\"btn-subtle\" data-action=\"detect_recurring\">Detect from history</button></div>")
+    if !s.recurring_draft.error.is_empty() {
+        out.push("<div class=\"editor-err\" role=\"alert\">${escape_html(s.recurring_draft.error)}</div>")
+    }
+    out.push("<div class=\"recurring-form\">")
+    out.push("<label class=\"field\"><span>Name</span><input type=\"text\" data-input=\"rec_name\" value=\"${escape_html(s.recurring_draft.name)}\" placeholder=\"e.g. Internet or Paycheck\"/></label>")
+    out.push("<label class=\"field\"><span>Amount</span><input type=\"text\" inputmode=\"decimal\" class=\"num\" data-input=\"rec_amount\" value=\"${escape_html(s.recurring_draft.amount_text)}\" placeholder=\"-85.00\"/></label>")
+    out.push("<label class=\"field\"><span>Cadence</span><select class=\"filter-select\" data-change=\"rec_cadence\">")
+    let cadences: Vec<str> = ["monthly", "biweekly", "weekly", "yearly"]
+    for c in cadences {
+        let sel = if s.recurring_draft.cadence == c { " selected" } else { "" }
+        out.push("<option value=\"$c\"$sel>${format_cadence_label(c)}</option>")
+    }
+    out.push("</select></label>")
+    out.push("<label class=\"field\"><span>Next due date</span><input type=\"text\" data-input=\"rec_due\" value=\"${escape_html(s.recurring_draft.next_due_date)}\" placeholder=\"YYYY-MM-DD\"/></label>")
+    out.push("<div class=\"field-actions\"><button type=\"button\" class=\"btn-primary\" data-action=\"create_recurring\">Add recurring</button></div>")
+    out.push("</div>")
+
+    if !s.recurring_error.is_empty() {
+        out.push(render_error_block("Could not load recurring schedule", s.recurring_error))
+    } else if s.recurring.items.is_empty() && s.recurring.upcoming.is_empty() {
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">No recurring bills or paychecks tracked yet. Add one above or scan your ledger history to detect repeated charges.</div></div>")
+    } else {
+        if !s.recurring.upcoming.is_empty() {
+            out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h3 class=\"section-title\">Upcoming 30-day schedule</h3><span class=\"section-meta num\">${s.recurring.upcoming.len()} scheduled</span></div>")
+            out.push("<div class=\"acct-list\">")
+            for ev in s.recurring.upcoming {
+                let ev_cls = if ev.expected_cents > 0 { "acct-bal num pos" } else { "acct-bal num" }
+                out.push("<div class=\"inst-row\">")
+                out.push("<div><div class=\"acct-name\">${escape_html(ev.name)}</div><div class=\"acct-inst\">${escape_html(format_short_date(ev.date))} · ${format_cadence_label(ev.cadence)}</div></div>")
+                out.push("<div class=\"$ev_cls\">${escape_html(format_usd_signed(ev.expected_cents))}</div>")
+                out.push("</div>")
+            }
+            out.push("</div></div>")
+        }
+        if !s.recurring.items.is_empty() {
+            out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h3 class=\"section-title\">Tracked series</h3></div>")
+            out.push("<div class=\"table-wrap\"><table class=\"tx-table\"><thead><tr><th>Item</th><th class=\"acct-col\">Cadence</th><th>Next due</th><th class=\"num-col\">Expected</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
+            for item in s.recurring.items {
+                let i_cls = if item.expected_cents > 0 { "tx-amt num pos" } else { "tx-amt num" }
+                out.push("<tr class=\"tx-row\" data-key=\"rec-${item.id}\">")
+                out.push("<td class=\"tx-merchant\">${escape_html(item.name)}</td>")
+                out.push("<td class=\"tx-acct\">${format_cadence_label(item.cadence)}</td>")
+                out.push("<td class=\"tx-date num\">${escape_html(format_short_date(item.next_due_date))}</td>")
+                out.push("<td class=\"$i_cls\">${escape_html(format_usd_signed(item.expected_cents))}</td>")
+                out.push("<td class=\"tx-actions\"><button type=\"button\" class=\"btn-subtle\" data-action=\"delete_recurring\" data-tx=\"${item.id}\">Delete</button></td>")
+                out.push("</tr>")
+            }
+            out.push("</tbody></table></div></div>")
+        }
+    }
+    out.push("</section>")
+    out
+}
+
 pub fn render_app(s: AppState) -> str {
     let out = "<div class=\"shell\">"
     out.push(render_nav(s))
@@ -649,6 +867,8 @@ pub fn render_app(s: AppState) -> str {
         out.push(render_accounts(s))
     } else if s.route == "/transactions" {
         out.push(render_transactions(s))
+    } else if s.route == "/plan" {
+        out.push(render_plan_page(s))
     } else if s.route == "/sync" {
         out.push(render_sync_page(s))
     } else {

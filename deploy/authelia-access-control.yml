@@ -1,0 +1,11 @@
+# Authelia access-control example for Obol.
+# Merge the rule below into your existing `access_control.rules`, before broader
+# rules. Obol is a single-household ledger with no internal user accounts, so
+# every authenticated user admitted by Authelia has full read/write access.
+access_control:
+  default_policy: deny
+  rules:
+    - domain: money.example.com          # CHANGE
+      policy: two_factor
+      subject:
+        - group:obol-admins              # CHANGE to your admin group

@@ -52,6 +52,36 @@ pub fn format_usd_signed(cents: i64) -> str {
     if cents > 0 { "+${format_usd(cents)}" } else { format_usd(cents) }
 }
 
+/// Formats share quantities stored as micros (1 share = 1_000_000) without trailing zeros.
+pub fn format_shares(micros: i64) -> str {
+    let neg = micros < 0
+    let a = abs_u64(micros)
+    let whole = a / 1000000u64
+    let frac = a % 1000000u64
+    let out = if neg { "-" } else { "" }
+    out.push(format_with_commas(whole))
+    if frac == 0u64 {
+        return out
+    }
+    let f = ""
+    std.text.push_u64(mut f, frac)
+    let padded = ""
+    let pad = 6u64 - f.len()
+    for _ in 0..pad {
+        padded.push("0")
+    }
+    padded.push(f)
+    let end = padded.len()
+    while end > 0u64 && padded.byte(end - 1u64) == 48u8 {
+        end = end - 1u64
+    }
+    if end > 0u64 {
+        out.push(".")
+        out.push(padded[..end])
+    }
+    out
+}
+
 /// Formats cents as plain decimal dollars for text inputs (e.g. "-45.20", "12.50").
 pub fn format_input_dollars(cents: i64) -> str {
     let neg = cents < 0

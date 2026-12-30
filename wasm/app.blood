@@ -258,6 +258,136 @@ pub struct RulesApplyView {
     pub transactions_updated: i64 = 0,
 }
 
+@derive(std.Json)
+pub struct BudgetCategoryView {
+    pub category_id: i64 = 0,
+    pub group_name: str = "",
+    pub category_name: str = "",
+    pub kind: str = "",
+    pub rollover_enabled: bool = false,
+    pub planned_cents: i64 = 0,
+    pub rollover_cents: i64 = 0,
+    pub available_cents: i64 = 0,
+    pub actual_cents: i64 = 0,
+    pub remaining_cents: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct BudgetMonthView {
+    pub month: str = "",
+    pub total_planned_cents: i64 = 0,
+    pub total_rollover_cents: i64 = 0,
+    pub total_available_cents: i64 = 0,
+    pub total_actual_cents: i64 = 0,
+    pub total_remaining_cents: i64 = 0,
+    pub items: Vec<BudgetCategoryView> = [],
+}
+
+@derive(Copy, std.Json)
+pub struct BudgetUpsertPayload {
+    pub planned_cents: i64 = 0,
+    pub rollover_enabled: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct RecurringItemWeb {
+    pub id: i64 = 0,
+    pub name: str = "",
+    pub merchant_pattern: str = "",
+    pub account_id: i64 = 0,
+    pub account_name: str = "",
+    pub category_id: i64 = 0,
+    pub category_name: str = "",
+    pub expected_cents: i64 = 0,
+    pub cadence: str = "",
+    pub next_due_date: str = "",
+    pub is_active: bool = true,
+}
+
+@derive(std.Json)
+pub struct ForecastEventWeb {
+    pub recurring_id: i64 = 0,
+    pub name: str = "",
+    pub date: str = "",
+    pub expected_cents: i64 = 0,
+    pub cadence: str = "",
+}
+
+@derive(std.Json)
+pub struct RecurringListWeb {
+    pub as_of: str = "",
+    pub upcoming_income_cents: i64 = 0,
+    pub upcoming_bills_cents: i64 = 0,
+    pub upcoming_net_cents: i64 = 0,
+    pub items: Vec<RecurringItemWeb> = [],
+    pub upcoming: Vec<ForecastEventWeb> = [],
+}
+
+@derive(std.Json)
+pub struct RecurringCreatePayload {
+    pub name: str = "",
+    pub expected_cents: i64 = 0,
+    pub cadence: str = "monthly",
+    pub next_due_date: str = "",
+}
+
+@derive(Copy, std.Json)
+pub struct RecurringDetectView {
+    pub detected: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct HoldingWeb {
+    pub id: i64 = 0,
+    pub account_id: i64 = 0,
+    pub account_name: str = "",
+    pub symbol: str = "",
+    pub name: str = "",
+    pub asset_class: str = "",
+    pub quantity_micros: i64 = 0,
+    pub price_cents: i64 = 0,
+    pub value_cents: i64 = 0,
+    pub cost_basis_cents: Option<i64> = .None,
+    pub gain_cents: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct HoldingsListWeb {
+    pub total_value_cents: i64 = 0,
+    pub total_cost_basis_cents: i64 = 0,
+    pub total_gain_cents: i64 = 0,
+    pub holdings: Vec<HoldingWeb> = [],
+}
+
+@derive(std.Json)
+pub struct HoldingUpsertPayload {
+    pub account_id: i64 = 0,
+    pub symbol: str = "",
+    pub name: str = "",
+    pub asset_class: str = "",
+    pub quantity_micros: i64 = 0,
+    pub price_cents: i64 = 0,
+    pub cost_basis_cents: Option<i64> = .None,
+}
+
+pub struct RecurringDraft {
+    pub name: str = "",
+    pub amount_text: str = "",
+    pub cadence: str = "monthly",
+    pub next_due_date: str = "",
+    pub error: str = "",
+}
+
+pub struct HoldingDraft {
+    pub account_id: i64 = 0,
+    pub symbol: str = "",
+    pub name: str = "",
+    pub shares_text: str = "",
+    pub price_text: str = "",
+    pub cost_text: str = "",
+    pub error: str = "",
+}
+
 pub struct RuleDraft {
     pub priority_text: str = "50",
     pub match_merchant: str = "",
@@ -282,6 +412,12 @@ pub struct AppState {
     pub rules: RulesListView = RulesListView {},
     pub rule_draft: RuleDraft = RuleDraft {},
     pub syncing: bool = false,
+    pub budget_month: str = "",
+    pub budgets: BudgetMonthView = BudgetMonthView {},
+    pub recurring: RecurringListWeb = RecurringListWeb {},
+    pub recurring_draft: RecurringDraft = RecurringDraft {},
+    pub holdings: HoldingsListWeb = HoldingsListWeb {},
+    pub holding_draft: HoldingDraft = HoldingDraft {},
     pub filter_search: str = "",
     pub filter_account_id: i64 = 0,
     pub filter_category_id: i64 = 0,
@@ -299,13 +435,64 @@ pub struct AppState {
     pub review_error: str = "",
     pub sync_error: str = "",
     pub rules_error: str = "",
+    pub budgets_error: str = "",
+    pub recurring_error: str = "",
+    pub holdings_error: str = "",
 }
 
 priv fn normalize_route(path: str) -> str {
     if path == "/accounts" { return "/accounts" }
     if path == "/transactions" { return "/transactions" }
+    if path == "/plan" { return "/plan" }
     if path == "/sync" { return "/sync" }
     "/"
+}
+
+priv fn shift_month(ym: str, delta: i64) -> str {
+    if ym.len() != 7 { return ym.clone() }
+    let y = (try std.num.parse_i64(ym[..4])).ok() ?? return ym.clone()
+    let m = (try std.num.parse_i64(ym[5..7])).ok() ?? return ym.clone()
+    let total = y * 12 + (m - 1) + delta
+    if total < 0 { return ym.clone() }
+    let ny = total / 12
+    let nm = (total % 12) + 1
+    let ms = if nm < 10 { "0$nm" } else { "$nm" }
+    "$ny-$ms"
+}
+
+priv fn parse_shares_micros(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let whole: i64 = 0
+    let frac: i64 = 0
+    let frac_digits: i64 = 0
+    let saw_dot = false
+    let saw_digit = false
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            saw_digit = true
+            let d = (b - 48u8).to_i64()
+            if !saw_dot {
+                whole = whole * 10 + d
+            } else if frac_digits < 6 {
+                frac = frac * 10 + d
+                frac_digits = frac_digits + 1
+            }
+        } else if b == 44u8 && !saw_dot {
+            // comma
+        } else if b == 46u8 && !saw_dot {
+            saw_dot = true
+        } else {
+            return .None
+        }
+    }
+    if !saw_digit { return .None }
+    while frac_digits < 6 {
+        frac = frac * 10
+        frac_digits = frac_digits + 1
+    }
+    .Some(whole * 1000000 + frac)
 }
 
 pub fn normalize_palette(id: str) -> str {
@@ -358,6 +545,10 @@ priv fn queue_initial_fetches(s: AppState, mut f: FrameOutput) {
     f.requests.push(HttpCommand { kind: "review", method: "GET", path: "/api/v1/transactions?needs_review=true&limit=25" })
     f.requests.push(HttpCommand { kind: "sync_status", method: "GET", path: "/api/v1/sync/status" })
     f.requests.push(HttpCommand { kind: "rules", method: "GET", path: "/api/v1/rules" })
+    let b_path = if s.budget_month.is_empty() { "/api/v1/budgets" } else { "/api/v1/budgets?month=${s.budget_month}" }
+    f.requests.push(HttpCommand { kind: "budgets", method: "GET", path: move b_path })
+    f.requests.push(HttpCommand { kind: "recurring", method: "GET", path: "/api/v1/recurring" })
+    f.requests.push(HttpCommand { kind: "holdings", method: "GET", path: "/api/v1/holdings" })
     queue_tx_fetch(s, mut f)
 }
 
@@ -450,6 +641,15 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
         } else if a.kind == "rules" {
             s.rules_error = move msg
             s.loaded = true
+        } else if a.kind == "budgets" {
+            s.budgets_error = move msg
+            s.loaded = true
+        } else if a.kind == "recurring" {
+            s.recurring_error = move msg
+            s.loaded = true
+        } else if a.kind == "holdings" {
+            s.holdings_error = move msg
+            s.loaded = true
         } else {
             if a.kind == "sync_run" { s.syncing = false }
             s.flash = msg.clone()
@@ -527,6 +727,73 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
             s.rules_error = "Could not parse rules list"
         }
         s.loaded = true
+    } else if a.kind == "budgets" || a.kind == "budget_save" {
+        if (try std.json.decode<BudgetMonthView>(a.payload)).ok() is .Some(v) {
+            if !v.month.is_empty() { s.budget_month = v.month.clone() }
+            s.budgets = move v
+            s.budgets_error = ""
+            if a.kind == "budget_save" {
+                s.flash = "Budget updated"
+                s.flash_error = false
+            }
+        } else {
+            s.budgets_error = "Could not parse budget data"
+        }
+        s.loaded = true
+    } else if a.kind == "recurring" {
+        if (try std.json.decode<RecurringListWeb>(a.payload)).ok() is .Some(v) {
+            if s.recurring_draft.next_due_date.is_empty() && !v.as_of.is_empty() {
+                s.recurring_draft.next_due_date = v.as_of.clone()
+            }
+            s.recurring = move v
+            s.recurring_error = ""
+        } else {
+            s.recurring_error = "Could not parse recurring items"
+        }
+        s.loaded = true
+    } else if a.kind == "recurring_create" {
+        s.recurring_draft.name = ""
+        s.recurring_draft.amount_text = ""
+        s.recurring_draft.error = ""
+        s.flash = "Recurring item added"
+        s.flash_error = false
+        f.requests.push(HttpCommand { kind: "recurring", method: "GET", path: "/api/v1/recurring" })
+    } else if a.kind == "recurring_delete" {
+        s.flash = "Recurring item removed"
+        s.flash_error = false
+        f.requests.push(HttpCommand { kind: "recurring", method: "GET", path: "/api/v1/recurring" })
+    } else if a.kind == "recurring_detect" {
+        if (try std.json.decode<RecurringDetectView>(a.payload)).ok() is .Some(rep) {
+            s.flash = if rep.detected == 0 {
+                "No new recurring patterns found"
+            } else {
+                "Detected ${rep.detected} recurring items"
+            }
+            s.flash_error = false
+            f.requests.push(HttpCommand { kind: "recurring", method: "GET", path: "/api/v1/recurring" })
+        }
+    } else if a.kind == "holdings" {
+        if (try std.json.decode<HoldingsListWeb>(a.payload)).ok() is .Some(v) {
+            s.holdings = move v
+            s.holdings_error = ""
+        } else {
+            s.holdings_error = "Could not parse holdings"
+        }
+        s.loaded = true
+    } else if a.kind == "holding_save" {
+        s.holding_draft.symbol = ""
+        s.holding_draft.name = ""
+        s.holding_draft.shares_text = ""
+        s.holding_draft.price_text = ""
+        s.holding_draft.cost_text = ""
+        s.holding_draft.error = ""
+        s.flash = "Holding saved"
+        s.flash_error = false
+        f.requests.push(HttpCommand { kind: "holdings", method: "GET", path: "/api/v1/holdings" })
+    } else if a.kind == "holding_delete" {
+        s.flash = "Holding removed"
+        s.flash_error = false
+        f.requests.push(HttpCommand { kind: "holdings", method: "GET", path: "/api/v1/holdings" })
     } else if a.kind == "sync_run" {
         s.syncing = false
         if (try std.json.decode<SyncReportView>(a.payload)).ok() is .Some(rep) {
@@ -649,9 +916,166 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
             f.requests.push(HttpCommand { kind: "rules", method: "GET", path: "/api/v1/rules" })
             queued = true
         }
+        if !s.budgets_error.is_empty() {
+            s.budgets_error = ""
+            let b_path = if s.budget_month.is_empty() { "/api/v1/budgets" } else { "/api/v1/budgets?month=${s.budget_month}" }
+            f.requests.push(HttpCommand { kind: "budgets", method: "GET", path: move b_path })
+            queued = true
+        }
+        if !s.recurring_error.is_empty() {
+            s.recurring_error = ""
+            f.requests.push(HttpCommand { kind: "recurring", method: "GET", path: "/api/v1/recurring" })
+            queued = true
+        }
+        if !s.holdings_error.is_empty() {
+            s.holdings_error = ""
+            f.requests.push(HttpCommand { kind: "holdings", method: "GET", path: "/api/v1/holdings" })
+            queued = true
+        }
         if !queued {
             queue_initial_fetches(s, mut f)
         }
+    } else if a.action == "budget_prev_month" || a.action == "budget_next_month" {
+        let delta: i64 = if a.action == "budget_prev_month" { -1 } else { 1 }
+        let base = if !s.budget_month.is_empty() { s.budget_month.clone() } else { s.budgets.month.clone() }
+        if !base.is_empty() {
+            let next_m = shift_month(base, delta)
+            s.budget_month = next_m.clone()
+            f.requests.push(HttpCommand { kind: "budgets", method: "GET", path: "/api/v1/budgets?month=$next_m" })
+        }
+    } else if a.action == "set_budget_amount" {
+        let month = if !s.budget_month.is_empty() { s.budget_month.clone() } else { s.budgets.month.clone() }
+        if !month.is_empty() && a.tx_id > 0 {
+            let .Some(cents) = parse_dollars_cents(a.value) else {
+                s.flash = "Enter a valid dollar amount for budget"
+                s.flash_error = true
+                f.html = render_app(s)
+                return move f
+            }
+            let clamped = if cents < 0 { -cents } else { cents }
+            f.requests.push(HttpCommand {
+                kind: "budget_save",
+                method: "PUT",
+                path: "/api/v1/budgets/$month/${a.tx_id}",
+                body: std.json.encode(BudgetUpsertPayload { planned_cents: clamped, rollover_enabled: .None }),
+            })
+        }
+    } else if a.action == "toggle_budget_rollover" {
+        let month = if !s.budget_month.is_empty() { s.budget_month.clone() } else { s.budgets.month.clone() }
+        if !month.is_empty() && a.tx_id > 0 {
+            let cur_planned: i64 = 0
+            for row in s.budgets.items {
+                if row.category_id == a.tx_id {
+                    cur_planned = row.planned_cents
+                    break
+                }
+            }
+            f.requests.push(HttpCommand {
+                kind: "budget_save",
+                method: "PUT",
+                path: "/api/v1/budgets/$month/${a.tx_id}",
+                body: std.json.encode(BudgetUpsertPayload { planned_cents: cur_planned, rollover_enabled: .Some(a.flag) }),
+            })
+        }
+    } else if a.action == "rec_name" {
+        s.recurring_draft.name = a.value.clone()
+    } else if a.action == "rec_amount" {
+        s.recurring_draft.amount_text = a.value.clone()
+    } else if a.action == "rec_cadence" {
+        s.recurring_draft.cadence = a.value.clone()
+    } else if a.action == "rec_due" {
+        s.recurring_draft.next_due_date = a.value.clone()
+    } else if a.action == "create_recurring" {
+        let nm = s.recurring_draft.name.trim()
+        let due = s.recurring_draft.next_due_date.trim()
+        if nm.is_empty() {
+            s.recurring_draft.error = "Enter a bill or income name"
+        } else if parse_dollars_cents(s.recurring_draft.amount_text) is .Some(cents) && cents != 0 {
+            if due.len() != 10 {
+                s.recurring_draft.error = "Choose a next due date (YYYY-MM-DD)"
+            } else {
+                s.recurring_draft.error = ""
+                f.requests.push(HttpCommand {
+                    kind: "recurring_create",
+                    method: "POST",
+                    path: "/api/v1/recurring",
+                    body: std.json.encode(RecurringCreatePayload {
+                        name: nm,
+                        expected_cents: cents,
+                        cadence: s.recurring_draft.cadence.clone(),
+                        next_due_date: due,
+                    }),
+                })
+            }
+        } else {
+            s.recurring_draft.error = "Enter a non-zero amount (negative for bills, positive for income)"
+        }
+    } else if a.action == "delete_recurring" {
+        f.requests.push(HttpCommand {
+            kind: "recurring_delete",
+            method: "DELETE",
+            path: "/api/v1/recurring/${a.tx_id}",
+        })
+    } else if a.action == "detect_recurring" {
+        f.requests.push(HttpCommand {
+            kind: "recurring_detect",
+            method: "POST",
+            path: "/api/v1/recurring/detect",
+            body: "{}",
+        })
+    } else if a.action == "hold_account" {
+        s.holding_draft.account_id = (try std.num.parse_i64(a.value)).ok() ?? 0
+    } else if a.action == "hold_symbol" {
+        s.holding_draft.symbol = a.value.clone()
+    } else if a.action == "hold_name" {
+        s.holding_draft.name = a.value.clone()
+    } else if a.action == "hold_shares" {
+        s.holding_draft.shares_text = a.value.clone()
+    } else if a.action == "hold_price" {
+        s.holding_draft.price_text = a.value.clone()
+    } else if a.action == "hold_cost" {
+        s.holding_draft.cost_text = a.value.clone()
+    } else if a.action == "save_holding" {
+        let acct = s.holding_draft.account_id
+        let sym = s.holding_draft.symbol.trim()
+        if acct <= 0 {
+            s.holding_draft.error = "Choose an account for this holding"
+        } else if sym.is_empty() {
+            s.holding_draft.error = "Enter a ticker symbol (for example VTI)"
+        } else if parse_shares_micros(s.holding_draft.shares_text) is .Some(qty) && qty > 0 {
+            if parse_dollars_cents(s.holding_draft.price_text) is .Some(px) && px >= 0 {
+                let cost_opt: Option<i64> = if s.holding_draft.cost_text.trim().is_empty() {
+                    .None
+                } else {
+                    parse_dollars_cents(s.holding_draft.cost_text)
+                }
+                s.holding_draft.error = ""
+                f.requests.push(HttpCommand {
+                    kind: "holding_save",
+                    method: "POST",
+                    path: "/api/v1/holdings",
+                    body: std.json.encode(HoldingUpsertPayload {
+                        account_id: acct,
+                        symbol: sym,
+                        name: s.holding_draft.name.trim(),
+                        asset_class: "",
+                        quantity_micros: qty,
+                        price_cents: px,
+                        cost_basis_cents: cost_opt,
+                    }),
+                })
+            } else {
+                s.holding_draft.error = "Enter a valid share price"
+            }
+        } else {
+            s.holding_draft.error = "Enter a positive share quantity"
+        }
+    } else if a.action == "delete_holding" {
+        f.requests.push(HttpCommand {
+            kind: "holding_delete",
+            method: "DELETE",
+            path: "/api/v1/holdings/${a.tx_id}",
+        })
     } else if a.action == "trigger_sync" {
         if !s.syncing {
             s.syncing = true

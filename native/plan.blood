@@ -1,0 +1,765 @@
+namespace obol
+
+@derive(std.Json)
+pub struct BudgetCategoryRow {
+    pub category_id: i64,
+    pub group_name: str,
+    pub category_name: str,
+    pub kind: str,
+    pub rollover_enabled: bool,
+    pub planned_cents: i64,
+    pub rollover_cents: i64,
+    pub available_cents: i64,
+    pub actual_cents: i64,
+    pub remaining_cents: i64,
+}
+
+@derive(std.Json)
+pub struct BudgetMonthResponse {
+    pub month: str,
+    pub total_planned_cents: i64,
+    pub total_rollover_cents: i64,
+    pub total_available_cents: i64,
+    pub total_actual_cents: i64,
+    pub total_remaining_cents: i64,
+    pub items: Vec<BudgetCategoryRow>,
+}
+
+@derive(Copy, std.Json)
+pub struct BudgetUpsert {
+    pub planned_cents: i64 = 0,
+    pub rollover_enabled: Option<bool> = .None,
+    pub rollover_cents: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct RecurringItemView {
+    pub id: i64,
+    pub name: str,
+    pub merchant_pattern: str,
+    pub account_id: i64,
+    pub account_name: str,
+    pub category_id: i64,
+    pub category_name: str,
+    pub expected_cents: i64,
+    pub cadence: str,
+    pub next_due_date: str,
+    pub is_active: bool,
+}
+
+@derive(std.Json)
+pub struct ForecastEvent {
+    pub recurring_id: i64,
+    pub name: str,
+    pub date: str,
+    pub expected_cents: i64,
+    pub cadence: str,
+}
+
+@derive(std.Json)
+pub struct RecurringResponse {
+    pub as_of: str,
+    pub upcoming_income_cents: i64,
+    pub upcoming_bills_cents: i64,
+    pub upcoming_net_cents: i64,
+    pub items: Vec<RecurringItemView>,
+    pub upcoming: Vec<ForecastEvent>,
+}
+
+@derive(std.Json)
+pub struct RecurringCreate {
+    pub name: str = "",
+    pub merchant_pattern: str = "",
+    pub account_id: Option<i64> = .None,
+    pub category_id: Option<i64> = .None,
+    pub expected_cents: i64 = 0,
+    pub cadence: str = "monthly",
+    pub next_due_date: str = "",
+}
+
+@derive(Copy, std.Json)
+pub struct RecurringDetectReport {
+    pub detected: i64,
+}
+
+@derive(std.Json)
+pub struct HoldingView {
+    pub id: i64,
+    pub account_id: i64,
+    pub account_name: str,
+    pub symbol: str,
+    pub name: str,
+    pub asset_class: str,
+    pub quantity_micros: i64,
+    pub price_cents: i64,
+    pub value_cents: i64,
+    pub cost_basis_cents: Option<i64>,
+    pub gain_cents: Option<i64>,
+    pub updated_at: i64,
+}
+
+@derive(std.Json)
+pub struct HoldingsResponse {
+    pub total_value_cents: i64,
+    pub total_cost_basis_cents: i64,
+    pub total_gain_cents: i64,
+    pub holdings: Vec<HoldingView>,
+}
+
+@derive(std.Json)
+pub struct HoldingUpsert {
+    pub account_id: i64 = 0,
+    pub symbol: str = "",
+    pub name: str = "",
+    pub asset_class: str = "",
+    pub quantity_micros: i64 = 0,
+    pub price_cents: i64 = 0,
+    pub value_cents: Option<i64> = .None,
+    pub cost_basis_cents: Option<i64> = .None,
+}
+
+priv fn is_valid_month(m: str) -> bool {
+    if m.len() != 7 { return false }
+    if m.byte(4) != 45u8 { return false }
+    let y = (try std.num.parse_u64(m[..4])).ok() ?? return false
+    let mo = (try std.num.parse_u64(m[5..7])).ok() ?? return false
+    y >= 1900u64 && y <= 2999u64 && mo >= 1u64 && mo <= 12u64
+}
+
+priv fn days_to_ymd(days: i64) -> str {
+    unix_to_ymd(days * 86400)
+}
+
+priv fn advance_date(ymd: str, cadence: str) -> Option<str> {
+    if cadence == "weekly" {
+        let d = ymd_to_days(ymd)?
+        return .Some(days_to_ymd(d + 7))
+    }
+    if cadence == "biweekly" {
+        let d = ymd_to_days(ymd)?
+        return .Some(days_to_ymd(d + 14))
+    }
+    let parts = ymd.trim().split("-")
+    if parts.len() != 3 { return .None }
+    let y = (try std.num.parse_u64(parts[0])).ok() ?? return .None
+    let m = (try std.num.parse_u64(parts[1])).ok() ?? return .None
+    let day = (try std.num.parse_u64(parts[2])).ok() ?? return .None
+    let ny = y
+    let nm = m
+    if cadence == "yearly" {
+        ny = ny + 1u64
+    } else {
+        if nm == 12u64 {
+            ny = ny + 1u64
+            nm = 1u64
+        } else {
+            nm = nm + 1u64
+        }
+    }
+    let max_d: u64 = match nm {
+        2u64 => {
+            let leap = (ny % 4u64 == 0u64 && ny % 100u64 != 0u64) || (ny % 400u64 == 0u64)
+            if leap { 29u64 } else { 28u64 }
+        }
+        4u64 | 6u64 | 9u64 | 11u64 => 30u64
+        _ => 31u64
+    }
+    let nd = if day > max_d { max_d } else { day }
+    let ys = "$ny"
+    let ms = if nm < 10u64 { "0$nm" } else { "$nm" }
+    let ds = if nd < 10u64 { "0$nd" } else { "$nd" }
+    .Some("$ys-$ms-$ds")
+}
+
+/// Computes actual expense spend (as a positive magnitude in cents) per category
+/// for a given `YYYY-MM` month, honoring transaction splits and excluding hidden
+/// rows and transfer categories.
+priv fn month_category_spend_map(mut db: bsqlite.Database, month: str) -> Map<i64, i64>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let map = Map.new<i64, i64>()
+    let sql = r#"
+        SELECT cat_id, SUM(amt) FROM (
+            SELECT t.category_id AS cat_id, t.amount_cents AS amt
+            FROM transactions t
+            WHERE t.is_hidden = 0
+              AND substr(t.date, 1, 7) = ?
+              AND t.category_id IS NOT NULL
+              AND NOT EXISTS (SELECT 1 FROM transaction_splits s WHERE s.transaction_id = t.id)
+            UNION ALL
+            SELECT s.category_id AS cat_id, s.amount_cents AS amt
+            FROM transaction_splits s
+            JOIN transactions t ON t.id = s.transaction_id
+            WHERE t.is_hidden = 0
+              AND substr(t.date, 1, 7) = ?
+              AND s.category_id IS NOT NULL
+        )
+        GROUP BY cat_id
+    "#
+    let rows = db.query_params(sql, [bsqlite.OwnedVal.text(month), bsqlite.OwnedVal.text(month)])?
+    for r in 0..rows.len() {
+        let cid = cell_i64(rows, r, 0)?
+        let net_amt = cell_i64(rows, r, 1)?
+        map.insert(cid, net_amt)
+    }
+    move map
+}
+
+/// Computes cumulative carried-in rollover for `category_id` prior to `month`
+/// across all earlier budgeted months (`SUM(planned - spent)`).
+priv fn compute_prior_rollover(mut db: bsqlite.Database, category_id: i64, month: str) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let b_rows = db.query_params(
+        "SELECT month, planned_cents, rollover_cents FROM budgets WHERE category_id = ? AND month < ? ORDER BY month ASC",
+        [bsqlite.OwnedVal.Int(category_id), bsqlite.OwnedVal.text(month)],
+    )?
+    if b_rows.is_empty() { return 0 }
+    let carry: i64 = 0
+    for r in 0..b_rows.len() {
+        let m = cell_str(b_rows, r, 0)?
+        let planned = cell_i64(b_rows, r, 1)?
+        let manual_r = cell_i64(b_rows, r, 2)?
+        let spend_map = month_category_spend_map(mut db, m)?
+        let raw_net = spend_map.lookup(category_id) ?? 0
+        let spent = if raw_net < 0 { -raw_net } else { 0 }
+        carry = carry + manual_r + planned - spent
+    }
+    carry
+}
+
+pub fn get_budget_month(mut db: bsqlite.Database, raw_month: str, now_s: i64) -> BudgetMonthResponse
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let trimmed = raw_month.trim()
+    let month = if is_valid_month(trimmed) {
+        trimmed.clone()
+    } else {
+        let today = unix_to_ymd(now_s)
+        today[..7].clone()
+    }
+
+    let spend_map = month_category_spend_map(mut db, month)?
+    let b_rows = db.query_params(
+        "SELECT category_id, planned_cents, rollover_cents FROM budgets WHERE month = ?",
+        [bsqlite.OwnedVal.text(month)],
+    )?
+    let planned_map = Map.new<i64, i64>()
+    let override_rollover = Map.new<i64, i64>()
+    for r in 0..b_rows.len() {
+        let cid = cell_i64(b_rows, r, 0)?
+        planned_map.insert(cid, cell_i64(b_rows, r, 1)?)
+        override_rollover.insert(cid, cell_i64(b_rows, r, 2)?)
+    }
+
+    let c_rows = db.query(
+        r#"
+        SELECT id, group_name, name, kind, rollover_enabled
+        FROM categories
+        WHERE is_hidden = 0 AND kind != 'transfer'
+        ORDER BY kind ASC, group_name ASC, sort_order ASC, name ASC
+        "#,
+    )?
+
+    let items: Vec<BudgetCategoryRow> = []
+    let tot_planned: i64 = 0
+    let tot_roll: i64 = 0
+    let tot_avail: i64 = 0
+    let tot_actual: i64 = 0
+
+    for r in 0..c_rows.len() {
+        let cid = cell_i64(c_rows, r, 0)?
+        let gname = cell_str(c_rows, r, 1)?
+        let cname = cell_str(c_rows, r, 2)?
+        let kind = cell_str(c_rows, r, 3)?
+        let roll_on = cell_i64(c_rows, r, 4)? != 0
+
+        let planned = planned_map.lookup(cid) ?? 0
+        let raw_net = spend_map.lookup(cid) ?? 0
+        let actual = if kind == "income" {
+            if raw_net > 0 { raw_net } else { 0 }
+        } else {
+            if raw_net < 0 { -raw_net } else { 0 }
+        }
+        let roll: i64 = if roll_on && kind == "expense" {
+            compute_prior_rollover(mut db, cid, month)? + (override_rollover.lookup(cid) ?? 0)
+        } else {
+            override_rollover.lookup(cid) ?? 0
+        }
+        let avail = planned + roll
+        let rem = if kind == "income" { actual - planned } else { avail - actual }
+
+        if kind == "expense" {
+            tot_planned = tot_planned + planned
+            tot_roll = tot_roll + roll
+            tot_avail = tot_avail + avail
+            tot_actual = tot_actual + actual
+        }
+
+        items.push(BudgetCategoryRow {
+            category_id: cid,
+            group_name: move gname,
+            category_name: move cname,
+            kind: move kind,
+            rollover_enabled: roll_on,
+            planned_cents: planned,
+            rollover_cents: roll,
+            available_cents: avail,
+            actual_cents: actual,
+            remaining_cents: rem,
+        })
+    }
+
+    BudgetMonthResponse {
+        month: move month,
+        total_planned_cents: tot_planned,
+        total_rollover_cents: tot_roll,
+        total_available_cents: tot_avail,
+        total_actual_cents: tot_actual,
+        total_remaining_cents: tot_avail - tot_actual,
+        items: move items,
+    }
+}
+
+pub fn upsert_budget(mut db: bsqlite.Database, month: str, category_id: i64, input: BudgetUpsert) -> bool
+    needs { std.sys.Fs } fails { StoreWriteError } {
+    if !is_valid_month(month.trim()) {
+        fail StoreWriteError.Invalid("month must be YYYY-MM")
+    }
+    if input.planned_cents < 0 {
+        fail StoreWriteError.Invalid("planned budget must be non-negative")
+    }
+    let chk = try db.query_params("SELECT id FROM categories WHERE id = ?", [bsqlite.OwnedVal.Int(category_id)])
+    let .Ok(c_rows) = move chk else { fail StoreWriteError.Db }
+    if c_rows.is_empty() { fail StoreWriteError.NotFound }
+
+    if input.rollover_enabled is .Some(on) {
+        let rv: i64 = if on { 1 } else { 0 }
+        let u = try db.exec_params(
+            "UPDATE categories SET rollover_enabled = ? WHERE id = ?",
+            [bsqlite.OwnedVal.Int(rv), bsqlite.OwnedVal.Int(category_id)],
+        )
+        if u.is_err() { fail StoreWriteError.Db }
+    }
+
+    let roll_c = input.rollover_cents ?? 0
+    let ins = try db.exec_params(
+        r#"
+        INSERT INTO budgets (month, category_id, planned_cents, rollover_cents)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(month, category_id) DO UPDATE SET
+            planned_cents = excluded.planned_cents,
+            rollover_cents = CASE WHEN ? THEN excluded.rollover_cents ELSE budgets.rollover_cents END
+        "#,
+        [
+            bsqlite.OwnedVal.text(month.trim()),
+            bsqlite.OwnedVal.Int(category_id),
+            bsqlite.OwnedVal.Int(input.planned_cents),
+            bsqlite.OwnedVal.Int(roll_c),
+            bsqlite.OwnedVal.Int(if input.rollover_cents.is_some() { 1 } else { 0 }),
+        ],
+    )
+    if ins.is_err() { fail StoreWriteError.Db }
+    true
+}
+
+pub fn list_recurring(mut db: bsqlite.Database, now_s: i64) -> RecurringResponse
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let today = unix_to_ymd(now_s)
+    let today_days = ymd_to_days(today) ?? 0
+    let end_days = today_days + 30
+
+    let rows = db.query(
+        r#"
+        SELECT
+            r.id,
+            r.name,
+            r.merchant_pattern,
+            COALESCE(r.account_id, 0),
+            COALESCE(a.display_name, a.name, ''),
+            COALESCE(r.category_id, 0),
+            COALESCE(c.name, ''),
+            r.expected_cents,
+            r.cadence,
+            r.next_due_date,
+            r.is_active
+        FROM recurring_items r
+        LEFT JOIN accounts a ON a.id = r.account_id
+        LEFT JOIN categories c ON c.id = r.category_id
+        ORDER BY r.is_active DESC, r.next_due_date ASC, r.name ASC
+        "#,
+    )?
+
+    let items: Vec<RecurringItemView> = []
+    let upcoming: Vec<ForecastEvent> = []
+    let up_inc: i64 = 0
+    let up_bills: i64 = 0
+
+    for i in 0..rows.len() {
+        let id = cell_i64(rows, i, 0)?
+        let name = cell_str(rows, i, 1)?
+        let pat = cell_str(rows, i, 2)?
+        let acct_id = cell_i64(rows, i, 3)?
+        let acct_name = cell_str(rows, i, 4)?
+        let cat_id = cell_i64(rows, i, 5)?
+        let cat_name = cell_str(rows, i, 6)?
+        let exp = cell_i64(rows, i, 7)?
+        let cad = cell_str(rows, i, 8)?
+        let due = cell_str(rows, i, 9)?
+        let active = cell_i64(rows, i, 10)? != 0
+
+        if active {
+            let cur_due = due.clone()
+            let guard: i64 = 0
+            while guard < 60 {
+                let .Some(d_days) = ymd_to_days(cur_due) else { break }
+                if d_days > end_days { break }
+                if d_days >= today_days {
+                    if exp > 0 { up_inc = up_inc + exp } else { up_bills = up_bills + exp }
+                    upcoming.push(ForecastEvent {
+                        recurring_id: id,
+                        name: name.clone(),
+                        date: cur_due.clone(),
+                        expected_cents: exp,
+                        cadence: cad.clone(),
+                    })
+                }
+                let .Some(next_d) = advance_date(cur_due, cad) else { break }
+                cur_due = move next_d
+                guard = guard + 1
+            }
+        }
+
+        items.push(RecurringItemView {
+            id,
+            name: move name,
+            merchant_pattern: move pat,
+            account_id: acct_id,
+            account_name: move acct_name,
+            category_id: cat_id,
+            category_name: move cat_name,
+            expected_cents: exp,
+            cadence: move cad,
+            next_due_date: move due,
+            is_active: active,
+        })
+    }
+
+    // Sort upcoming forecast chronologically
+    for i in 0..upcoming.len() {
+        let j = i + 1
+        while j < upcoming.len() {
+            if upcoming[j].date < upcoming[i].date {
+                let tmp = upcoming[i].clone()
+                upcoming[i] = upcoming[j].clone()
+                upcoming[j] = move tmp
+            }
+            j = j + 1
+        }
+    }
+
+    RecurringResponse {
+        as_of: move today,
+        upcoming_income_cents: up_inc,
+        upcoming_bills_cents: up_bills,
+        upcoming_net_cents: up_inc + up_bills,
+        items: move items,
+        upcoming: move upcoming,
+    }
+}
+
+pub fn create_recurring(mut db: bsqlite.Database, input: RecurringCreate) -> RecurringItemView
+    needs { std.sys.Fs } fails { StoreWriteError } {
+    let name = input.name.trim()
+    if name.is_empty() { fail StoreWriteError.Invalid("name is required") }
+    if input.expected_cents == 0 { fail StoreWriteError.Invalid("expected amount must be non-zero") }
+    let cad = input.cadence.trim()
+    if cad != "weekly" && cad != "biweekly" && cad != "monthly" && cad != "yearly" {
+        fail StoreWriteError.Invalid("cadence must be weekly, biweekly, monthly, or yearly")
+    }
+    let .Some(due) = (try normalize_date(input.next_due_date)).ok() else {
+        fail StoreWriteError.Invalid("next_due_date must be YYYY-MM-DD")
+    }
+    let pat = if input.merchant_pattern.trim().is_empty() { name.clone() } else { input.merchant_pattern.trim() }
+    let acct_v = match input.account_id {
+        .Some(id) => if id > 0 { bsqlite.OwnedVal.Int(id) } else { bsqlite.OwnedVal.Null }
+        .None => bsqlite.OwnedVal.Null
+    }
+    let cat_v = match input.category_id {
+        .Some(id) => if id > 0 { bsqlite.OwnedVal.Int(id) } else { bsqlite.OwnedVal.Null }
+        .None => bsqlite.OwnedVal.Null
+    }
+    let ins = try db.exec_params(
+        r#"
+        INSERT INTO recurring_items (
+            name, merchant_pattern, account_id, category_id,
+            expected_cents, cadence, next_due_date, is_active
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, 1)
+        "#,
+        [
+            bsqlite.OwnedVal.text(name),
+            bsqlite.OwnedVal.text(pat),
+            acct_v,
+            cat_v,
+            bsqlite.OwnedVal.Int(input.expected_cents),
+            bsqlite.OwnedVal.text(cad),
+            bsqlite.OwnedVal.text(due),
+        ],
+    )
+    if ins.is_err() { fail StoreWriteError.Db }
+    let new_id = db.last_insert_rowid()
+    let list_res: Option<RecurringResponse> = try list_recurring(mut db, 0)
+    let .Some(resp) = move list_res else { fail StoreWriteError.Db }
+    for item in resp.items {
+        if item.id == new_id { return item.clone() }
+    }
+    fail StoreWriteError.Db
+}
+
+pub fn delete_recurring(mut db: bsqlite.Database, id: i64) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = db.exec_params("DELETE FROM recurring_items WHERE id = ?", [bsqlite.OwnedVal.Int(id)])?
+    n > 0
+}
+
+priv struct MerchOcc {
+    date: str,
+    days: i64,
+    amount_cents: i64,
+    account_id: i64,
+    category_id: i64,
+}
+
+/// Scans non-hidden transactions for repeated monthly (~25-35d) or biweekly (~12-16d)
+/// patterns with consistent amounts (within 10%) and inserts newly detected items.
+pub fn detect_recurring_candidates(mut db: bsqlite.Database) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let existing_rows = db.query("SELECT LOWER(merchant_pattern) FROM recurring_items")?
+    let existing = Set.new<str>()
+    for r in 0..existing_rows.len() {
+        existing.insert(cell_str(existing_rows, r, 0)?)
+    }
+
+    let rows = db.query(
+        r#"
+        SELECT t.merchant_name, t.date, t.amount_cents, t.account_id, COALESCE(t.category_id, 0)
+        FROM transactions t
+        LEFT JOIN categories c ON c.id = t.category_id
+        WHERE t.is_hidden = 0 AND t.transfer_pair_id IS NULL AND COALESCE(c.kind, '') != 'transfer'
+        ORDER BY LOWER(t.merchant_name) ASC, t.date ASC
+        "#,
+    )?
+
+    let groups = Map.new<str, Vec<MerchOcc>>()
+    let display = Map.new<str, str>()
+    let order: Vec<str> = []
+
+    for r in 0..rows.len() {
+        let name = cell_str(rows, r, 0)?.trim()
+        if name.is_empty() { continue }
+        let key = std.text.ascii_lower_str(name)
+        let d_str = cell_str(rows, r, 1)?
+        let .Some(days) = ymd_to_days(d_str) else { continue }
+        let occ = MerchOcc {
+            date: move d_str,
+            days,
+            amount_cents: cell_i64(rows, r, 2)?,
+            account_id: cell_i64(rows, r, 3)?,
+            category_id: cell_i64(rows, r, 4)?,
+        }
+        match groups.lookup(key) {
+            .Some(cur_v) => {
+                let cur = cur_v.clone()
+                cur.push(move occ)
+                groups.insert(move key, move cur)
+            }
+            .None => {
+                groups.insert(key.clone(), [move occ])
+                display.insert(key.clone(), move name)
+                order.push(move key)
+            }
+        }
+    }
+
+    let inserted: i64 = 0
+    for key in order {
+        if existing.contains(key) { continue }
+        let occs = groups.lookup(key) ?? []
+        if occs.len() < 2 { continue }
+
+        let last = occs[occs.len() - 1]
+        let prev = occs[occs.len() - 2]
+        let gap = last.days - prev.days
+        let cadence = if gap >= 25 && gap <= 35 {
+            "monthly"
+        } else if gap >= 12 && gap <= 16 {
+            "biweekly"
+        } else {
+            continue
+        }
+
+        // Require same sign and within +/-10% amount
+        if (last.amount_cents < 0 && prev.amount_cents >= 0) || (last.amount_cents > 0 && prev.amount_cents <= 0) {
+            continue
+        }
+        let diff = if last.amount_cents > prev.amount_cents { last.amount_cents - prev.amount_cents } else { prev.amount_cents - last.amount_cents }
+        let mag = if last.amount_cents < 0 { -last.amount_cents } else { last.amount_cents }
+        if mag == 0 || diff * 10 > mag { continue }
+
+        let .Some(next_due) = advance_date(last.date, cadence) else { continue }
+        let disp = display.lookup(key) ?? key.clone()
+        let cat_val = if last.category_id > 0 { bsqlite.OwnedVal.Int(last.category_id) } else { bsqlite.OwnedVal.Null }
+        let _ = db.exec_params(
+            "INSERT INTO recurring_items (name, merchant_pattern, account_id, category_id, expected_cents, cadence, next_due_date, is_active) VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+            [
+                bsqlite.OwnedVal.text(disp),
+                bsqlite.OwnedVal.text(disp),
+                bsqlite.OwnedVal.Int(last.account_id),
+                cat_val,
+                bsqlite.OwnedVal.Int(last.amount_cents),
+                bsqlite.OwnedVal.text(cadence),
+                bsqlite.OwnedVal.text(next_due),
+            ],
+        )?
+        existing.insert(key.clone())
+        inserted = inserted + 1
+    }
+    inserted
+}
+
+pub fn list_holdings(mut db: bsqlite.Database) -> HoldingsResponse
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let rows = db.query(
+        r#"
+        SELECT
+            h.id,
+            h.account_id,
+            COALESCE(a.display_name, a.name, ''),
+            h.symbol,
+            h.name,
+            COALESCE(h.asset_class, ''),
+            h.quantity_micros,
+            h.price_cents,
+            h.value_cents,
+            h.cost_basis_cents,
+            h.updated_at
+        FROM holdings h
+        JOIN accounts a ON a.id = h.account_id
+        ORDER BY h.value_cents DESC, h.symbol ASC
+        "#,
+    )?
+    let out: Vec<HoldingView> = []
+    let tot_val: i64 = 0
+    let tot_cost: i64 = 0
+
+    for r in 0..rows.len() {
+        let val = cell_i64(rows, r, 8)?
+        let cost_opt: Option<i64> = match rows.cell(r, 9) {
+            .Some(.Int(n)) => .Some(n)
+            _ => .None
+        }
+        let gain_opt: Option<i64> = match cost_opt {
+            .Some(c) => .Some(val - c)
+            .None => .None
+        }
+        tot_val = tot_val + val
+        if cost_opt is .Some(c) { tot_cost = tot_cost + c }
+        out.push(HoldingView {
+            id: cell_i64(rows, r, 0)?,
+            account_id: cell_i64(rows, r, 1)?,
+            account_name: cell_str(rows, r, 2)?,
+            symbol: cell_str(rows, r, 3)?,
+            name: cell_str(rows, r, 4)?,
+            asset_class: cell_str(rows, r, 5)?,
+            quantity_micros: cell_i64(rows, r, 6)?,
+            price_cents: cell_i64(rows, r, 7)?,
+            value_cents: val,
+            cost_basis_cents: cost_opt,
+            gain_cents: gain_opt,
+            updated_at: cell_i64(rows, r, 10)?,
+        })
+    }
+
+    HoldingsResponse {
+        total_value_cents: tot_val,
+        total_cost_basis_cents: tot_cost,
+        total_gain_cents: if tot_cost > 0 { tot_val - tot_cost } else { 0 },
+        holdings: move out,
+    }
+}
+
+pub fn upsert_holding(mut db: bsqlite.Database, input: HoldingUpsert, now_s: i64) -> HoldingView
+    needs { std.sys.Fs } fails { StoreWriteError } {
+    if input.account_id <= 0 { fail StoreWriteError.Invalid("account_id is required") }
+    let sym = std.text.ascii_upper_str(input.symbol.trim())
+    if sym.is_empty() { fail StoreWriteError.Invalid("symbol is required") }
+    if input.quantity_micros <= 0 { fail StoreWriteError.Invalid("quantity must be positive") }
+    if input.price_cents < 0 { fail StoreWriteError.Invalid("price must be non-negative") }
+
+    let chk = try db.query_params("SELECT id FROM accounts WHERE id = ?", [bsqlite.OwnedVal.Int(input.account_id)])
+    let .Ok(a_rows) = move chk else { fail StoreWriteError.Db }
+    if a_rows.is_empty() { fail StoreWriteError.NotFound }
+
+    let label = if input.name.trim().is_empty() { sym.clone() } else { input.name.trim() }
+    let val_cents = match input.value_cents {
+        .Some(v) => v
+        .None => (input.quantity_micros * input.price_cents + 500000) / 1000000
+    }
+    let cost_val = match input.cost_basis_cents {
+        .Some(c) => bsqlite.OwnedVal.Int(c)
+        .None => bsqlite.OwnedVal.Null
+    }
+    let ac_val = if input.asset_class.trim().is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(input.asset_class.trim()) }
+
+    let ins = try db.exec_params(
+        r#"
+        INSERT INTO holdings (
+            account_id, symbol, name, asset_class,
+            quantity_micros, price_cents, value_cents, cost_basis_cents, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(account_id, symbol) DO UPDATE SET
+            name = excluded.name,
+            asset_class = COALESCE(excluded.asset_class, holdings.asset_class),
+            quantity_micros = excluded.quantity_micros,
+            price_cents = excluded.price_cents,
+            value_cents = excluded.value_cents,
+            cost_basis_cents = COALESCE(excluded.cost_basis_cents, holdings.cost_basis_cents),
+            updated_at = excluded.updated_at
+        "#,
+        [
+            bsqlite.OwnedVal.Int(input.account_id),
+            bsqlite.OwnedVal.text(sym),
+            bsqlite.OwnedVal.text(label),
+            ac_val,
+            bsqlite.OwnedVal.Int(input.quantity_micros),
+            bsqlite.OwnedVal.Int(input.price_cents),
+            bsqlite.OwnedVal.Int(val_cents),
+            cost_val,
+            bsqlite.OwnedVal.Int(now_s),
+        ],
+    )
+    if ins.is_err() { fail StoreWriteError.Db }
+
+    let today = unix_to_ymd(now_s)
+    let snap = try db.exec_params(
+        "INSERT INTO holding_snapshots (account_id, date, symbol, quantity_micros, value_cents) VALUES (?, ?, ?, ?, ?) ON CONFLICT(account_id, date, symbol) DO UPDATE SET quantity_micros = excluded.quantity_micros, value_cents = excluded.value_cents",
+        [
+            bsqlite.OwnedVal.Int(input.account_id),
+            bsqlite.OwnedVal.text(today),
+            bsqlite.OwnedVal.text(sym),
+            bsqlite.OwnedVal.Int(input.quantity_micros),
+            bsqlite.OwnedVal.Int(val_cents),
+        ],
+    )
+    if snap.is_err() { fail StoreWriteError.Db }
+
+    let all: Option<HoldingsResponse> = try list_holdings(mut db)
+    let .Some(resp) = move all else { fail StoreWriteError.Db }
+    for h in resp.holdings {
+        if h.account_id == input.account_id && h.symbol == sym { return h.clone() }
+    }
+    fail StoreWriteError.Db
+}
+
+pub fn delete_holding(mut db: bsqlite.Database, id: i64) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = db.exec_params("DELETE FROM holdings WHERE id = ?", [bsqlite.OwnedVal.Int(id)])?
+    n > 0
+}

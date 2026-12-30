@@ -1,0 +1,69 @@
+# Reference deployment: Obol behind Traefik v3 with an authentication middleware
+# (such as Authelia). Merge this service and networks into your stack and update
+# values marked CHANGE.
+#
+# Expected host layout relative to this Compose file:
+#   .env        OBOL_IMAGE, OBOL_AUTH_MIDDLEWARE, optional OBOL_UID/OBOL_GID
+#               (see deploy/env.example)
+#   data/       SQLite ledger (obol.db, WAL files)       -> /data
+#   secrets/    SimpleFIN Access URL (simplefin.url, 0600) -> /run/secrets (ro)
+#
+# Network design:
+#   obol-ingress  internal (no internet), shared ONLY with Traefik.
+#   egress        bridge for outbound HTTPS sync to SimpleFIN Bridge.
+#   No `ports:` are published. Obol is reachable only through Traefik.
+
+name: obol
+
+services:
+  obol:
+    image: ${OBOL_IMAGE:?set OBOL_IMAGE in .env to an image tag or digest}
+    container_name: obol
+    restart: unless-stopped
+    # Any non-root UID:GID works; data/ and secrets/ must be readable by it.
+    user: "${OBOL_UID:-10001}:${OBOL_GID:-10001}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 256
+    mem_limit: 512m
+    stop_grace_period: 20s
+    tmpfs:
+      - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+    environment:
+      OBOL_PUBLIC_URL: https://money.example.com             # CHANGE: exact https origin, no path
+      OBOL_SIMPLEFIN_URL_FILE: /run/secrets/simplefin.url
+      OBOL_SYNC_INTERVAL_HOURS: "12"
+    volumes:
+      - ./data:/data
+      - ./secrets:/run/secrets:ro
+    networks:
+      - obol-ingress
+      - egress
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"
+    labels:
+      traefik.enable: "true"
+      traefik.docker.network: obol-ingress
+      traefik.http.services.obol.loadbalancer.server.port: "8080"
+
+      # WARNING: Obol has no built-in login. Always put an authentication
+      # middleware such as Authelia in front of this router.
+      traefik.http.routers.obol.rule: Host(`money.example.com`)                  # CHANGE
+      traefik.http.routers.obol.entrypoints: websecure                           # CHANGE to your TLS entrypoint
+      traefik.http.routers.obol.tls: "true"
+      # traefik.http.routers.obol.tls.certresolver: letsencrypt                  # if Traefik issues certificates
+      traefik.http.routers.obol.middlewares: ${OBOL_AUTH_MIDDLEWARE:?set OBOL_AUTH_MIDDLEWARE in .env}
+      traefik.http.routers.obol.service: obol
+
+networks:
+  obol-ingress:
+    # Isolated proxy network also joined by Traefik:
+    #   docker network create --driver bridge --internal obol-ingress
+    external: true
+  egress:
+    driver: bridge

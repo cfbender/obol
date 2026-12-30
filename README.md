@@ -35,7 +35,7 @@ blood build obol.main --release -o obol
   --sync-interval-hours 12
 ```
 
-Open `http://127.0.0.1:8080/` for the Blood-to-Wasm ledger (Ledger, Accounts, Transactions, Sync & rules, and 6 Mintmarks palettes).
+Open `http://127.0.0.1:8080/` for the Blood-to-Wasm ledger (Ledger, Accounts & holdings, Transactions, Plan, Sync & rules, and 6 Mintmarks palettes).
 
 For per-account Monarch balance exports where credit card or loan debt is listed as a positive number:
 
@@ -43,9 +43,25 @@ For per-account Monarch balance exports where credit card or loan debt is listed
 ./obol import-monarch-balances ./obol.db card.csv --account "Chase Sapphire Reserve" --negate
 ```
 
+## Docker deployment (Traefik + Authelia)
+
+Build the minimal multi-stage `debian:trixie-slim` image (no Node, React, or `curl` at runtime; healthcheck uses `/usr/local/bin/obol healthcheck`):
+
+```sh
+docker build -t obol:local .
+```
+
+Copy `deploy/env.example` to `deploy/.env`, create `deploy/data` and `deploy/secrets` owned by `10001:10001` (or your `OBOL_UID:OBOL_GID`), claim your SimpleFIN token into `deploy/secrets/simplefin.url`, and merge `deploy/compose.yaml` and `deploy/authelia-access-control.yml` into your Traefik stack:
+
+```sh
+docker run --rm --user 10001:10001 -v "$(pwd)/deploy/secrets:/run/secrets" \
+  obol:local simplefin-claim /run/secrets/simplefin.url "$SIMPLEFIN_SETUP_TOKEN"
+docker compose -f deploy/compose.yaml up -d
+```
+
 ## HTTP API
 
-- `GET /`, `/accounts`, `/transactions`, `/sync`, `/assets/*` (Blood Wasm dashboard)
+- `GET /`, `/accounts`, `/transactions`, `/plan`, `/sync`, `/assets/*` (Blood Wasm dashboard)
 - `GET /healthz`
 - `GET /api/v1/accounts`
 - `GET /api/v1/categories`
@@ -54,6 +70,9 @@ For per-account Monarch balance exports where credit card or loan debt is listed
 - `PUT /api/v1/transactions/{id}/splits` (`splits: [{ category_id, amount_cents, notes }]`, sum validated against parent; requires `X-Obol-Client: web`)
 - `GET /api/v1/net-worth` (`from`, `to`, forward-filled per account)
 - `GET /api/v1/cashflow` (`from`, `to`, excluding hidden rows and transfer categories)
+- `GET /api/v1/budgets` (`month=YYYY-MM`), `PUT /api/v1/budgets/{month}/{category_id}` (planned amount + rollover toggle; requires `X-Obol-Client: web`)
+- `GET /api/v1/recurring`, `POST /api/v1/recurring`, `POST /api/v1/recurring/detect`, `DELETE /api/v1/recurring/{id}` (mutations require `X-Obol-Client: web`)
+- `GET /api/v1/holdings`, `POST /api/v1/holdings`, `DELETE /api/v1/holdings/{id}` (mutations require `X-Obol-Client: web`)
 - `GET /api/v1/sync/status` (institution health, `needs_reauth` alerts, recent sync runs)
 - `POST /api/v1/sync/run` (`{ "days": 30 }`; requires `X-Obol-Client: web`)
 - `POST /api/v1/imports/paypal` (`{ "csv": "...", "account_name": "PayPal" }`; requires `X-Obol-Client: web`)

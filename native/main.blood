@@ -12,7 +12,8 @@ Usage:
   obol sync <db> [--access-url-file PATH] [--days 30]
   obol rules-apply <db>
   obol summary <db>
-  obol serve <db> [--host 127.0.0.1] [--port 8080] [--public-origin URL] [--static-dir DIR]
+  obol healthcheck [--port 8080]
+  obol serve [db] [--host 127.0.0.1] [--port 8080] [--public-origin URL] [--static-dir DIR]
                   [--simplefin-url-file PATH] [--sync-interval-hours 12]
 "#
 }
@@ -296,19 +297,48 @@ priv fn cmd_summary(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.s
     0
 }
 
-priv fn cmd_serve(args: Vec<str>) -> u8 needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
-    if args.len() < 2 {
-        std.sys.Stdio.eprintln("Usage: obol serve <db> [--host 127.0.0.1] [--port 8080] [--public-origin URL] [--static-dir DIR] [--simplefin-url-file PATH] [--sync-interval-hours 12]")
-        return 2
+priv fn cmd_healthcheck(args: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let port_str = std.sys.Env.var("OBOL_PORT") ?? "8080"
+    let port = ((try std.num.parse_u64(port_str)).ok() ?? 8080u64).to_u16()
+    if args.len() == 3 && args[1] == "--port" {
+        let p = (try std.num.parse_u64(args[2])).ok() ?? 0u64
+        if p == 0u64 || p > 65535u64 { return 2 }
+        port = p.to_u16()
     }
-    let db_path = args[1]
-    let host = "127.0.0.1"
-    let port = 8080u16
+    let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(0x7f000001u32), port)
+    let timeout = std.os.Timespec { sec: 2, nsec: 0 }
+    let .Ok(fd) = (try std.sys.Net.connect(addr, .Some(timeout))) else {
+        std.sys.Stdio.eprintln("obol healthcheck failed: could not connect to 127.0.0.1:$port")
+        return 1
+    }
+    defer { std.sys.Net.close_quiet(move fd) }
+    let req = "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+    if (try std.sys.Net.send(fd, std.bytes.of_str(req))).is_err() { return 1 }
+    let buf = std.bytes.Bytes.new()
+    let n = (try std.sys.Net.recv_upto(fd, mut buf, 1024)).ok() ?? 0u64
+    if n == 0u64 { return 1 }
+    let text = std.text.from_utf8_slice(buf.view_of()) ?? ""
+    if text.starts_with("HTTP/1.1 200") {
+        std.sys.Stdio.write_out("ok\n")?
+        return 0
+    }
+    1
+}
+
+priv fn cmd_serve(args: Vec<str>) -> u8 needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
+    let db_path = std.sys.Env.var("OBOL_DB_PATH") ?? ""
+    let host = std.sys.Env.var("OBOL_HOST") ?? "127.0.0.1"
+    let port_env = std.sys.Env.var("OBOL_PORT") ?? "8080"
+    let port = ((try std.num.parse_u64(port_env)).ok() ?? 8080u64).to_u16()
     let public_origin = std.sys.Env.var("OBOL_PUBLIC_URL") ?? ""
     let static_dir = std.sys.Env.var("OBOL_STATIC_DIR") ?? "./wasm/dist"
     let simplefin_url_file = std.sys.Env.var("OBOL_SIMPLEFIN_URL_FILE") ?? ""
     let sync_interval_hours = (try std.num.parse_u64(std.sys.Env.var("OBOL_SYNC_INTERVAL_HOURS") ?? "12")).ok() ?? 12u64
-    let i = 2u64
+    let i = 1u64
+    if i < args.len() && !args[i].starts_with("--") {
+        db_path = args[i].clone()
+        i = i + 1
+    }
     while i < args.len() {
         if args[i] == "--host" && i + 1 < args.len() {
             host = args[i + 1].clone()
@@ -337,6 +367,10 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { OpenSSL, std.sys.Fs, std.sys.Net
             std.sys.Stdio.eprintln("Unknown flag: ${args[i]}")
             return 2
         }
+    }
+    if db_path.trim().is_empty() {
+        std.sys.Stdio.eprintln("Usage: obol serve <db> (or set OBOL_DB_PATH)")
+        return 2
     }
     run_server(db_path, host, port, public_origin, static_dir, simplefin_url_file, sync_interval_hours)?
 }
@@ -379,6 +413,9 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
         if args[0] == "summary" {
             if args.len() != 2 { std.sys.Stdio.eprintln("Usage: obol summary <db>"); return 2 }
             return cmd_summary(args[1])?
+        }
+        if args[0] == "healthcheck" {
+            return cmd_healthcheck(args)?
         }
         if args[0] == "serve" {
             return cmd_serve(args)?

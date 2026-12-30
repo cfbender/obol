@@ -152,6 +152,13 @@ pub fn route_get(mut db: bsqlite.Database, path: str, query: str) -> http.Respon
             .None => http.Response.json(500, ApiError { error: "failed to load rules" })
         }
     }
+    if path == "/api/v1/holdings" {
+        let res: Option<HoldingsResponse> = try list_holdings(mut db)
+        return match res {
+            .Some(v) => http.Response.json(200, v)
+            .None => http.Response.json(500, ApiError { error: "failed to load holdings" })
+        }
+    }
     http.Response.json(404, ApiError { error: "not found" })
 }
 
@@ -169,7 +176,7 @@ priv fn serve_static_asset(static_dir: str, path: str) -> http.Response needs { 
     }
     let filename = ""
     let content_type = ""
-    if path == "/" || path == "/accounts" || path == "/transactions" || path == "/sync" {
+    if path == "/" || path == "/accounts" || path == "/transactions" || path == "/plan" || path == "/sync" {
         filename = "index.html"
         content_type = "text/html; charset=utf-8"
     } else if path == "/assets/obol.wasm" {
@@ -212,6 +219,7 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
         b.add(.Get, "/", 10)?
         b.add(.Get, "/accounts", 11)?
         b.add(.Get, "/transactions", 12)?
+        b.add(.Get, "/plan", 18)?
         b.add(.Get, "/sync", 17)?
         b.add(.Get, "/assets/obol.wasm", 13)?
         b.add(.Get, "/assets/bridge.js", 14)?
@@ -232,10 +240,24 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
         b.add(.Post, "/api/v1/rules", 24)?
         b.add(.Post, "/api/v1/rules/apply", 25)?
         b.add(.Delete, "/api/v1/rules/{id}", 26)?
+        b.add(.Get, "/api/v1/budgets", 30)?
+        b.add(.Put, "/api/v1/budgets/{month}/{category_id}", 31)?
+        b.add(.Get, "/api/v1/recurring", 32)?
+        b.add(.Post, "/api/v1/recurring", 33)?
+        b.add(.Post, "/api/v1/recurring/detect", 34)?
+        b.add(.Delete, "/api/v1/recurring/{id}", 35)?
+        b.add(.Get, "/api/v1/holdings", 36)?
+        b.add(.Post, "/api/v1/holdings", 37)?
+        b.add(.Delete, "/api/v1/holdings/{id}", 38)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
-        if (req.header("sec-fetch-site") ?? "") == "cross-site" {
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        let is_mutation = req.method() is .Patch
+            || req.method() is .Put
+            || req.method() is .Post
+            || req.method() is .Delete
+        if (req.header("sec-fetch-site") ?? "") == "cross-site" && (is_mutation || path.starts_with("/api/")) {
             return http.Response.json(403, ApiError { error: "cross-site requests are forbidden" })
         }
         let origin = req.header("origin") ?? ""
@@ -245,7 +267,6 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
         if http.unmatched_response(req) is .Some(unmatched) {
             return move unmatched
         }
-        let path = std.text.from_utf8_slice(req.path()) ?? ""
         if path == "/healthz" {
             return http.Response.json(200, HealthResponse { status: "ok" })
         }
@@ -253,10 +274,6 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
             return serve_static_asset(cfg.static_dir, path)
         }
 
-        let is_mutation = req.method() is .Patch
-            || req.method() is .Put
-            || req.method() is .Post
-            || req.method() is .Delete
         if is_mutation && (req.header("x-obol-client") ?? "") != "web" {
             return http.Response.json(403, ApiError { error: "missing X-Obol-Client header" })
         }
@@ -379,6 +396,98 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
                 .Err(_) => http.Response.json(500, ApiError { error: "failed to delete rule" })
             }
         }
+        if route_id == 30u32 {
+            let q = parse_query_map(std.text.from_utf8_slice(req.query()) ?? "")
+            let month = q.lookup("month") ?? ""
+            let res: Option<BudgetMonthResponse> = try get_budget_month(mut db, month, now_s)
+            return match res {
+                .Some(v) => http.Response.json(200, v)
+                .None => http.Response.json(500, ApiError { error: "failed to load budgets" })
+            }
+        }
+        if route_id == 31u32 {
+            let month = req.param(0) ?? ""
+            let cat_str = req.param(1) ?? ""
+            let .Some(cat_id) = (try std.num.parse_i64(cat_str)).ok() else {
+                return http.Response.json(400, ApiError { error: "invalid category id" })
+            }
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<BudgetUpsert>(raw_body)
+            let .Ok(up) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid budget json" })
+            }
+            let saved = try upsert_budget(mut db, month, cat_id, up)
+            if saved is .Err(err) {
+                return write_error_response(move err)
+            }
+            let res: Option<BudgetMonthResponse> = try get_budget_month(mut db, month, now_s)
+            return match res {
+                .Some(v) => http.Response.json(200, v)
+                .None => http.Response.json(500, ApiError { error: "failed to reload budgets" })
+            }
+        }
+        if route_id == 32u32 {
+            let res: Option<RecurringResponse> = try list_recurring(mut db, now_s)
+            return match res {
+                .Some(v) => http.Response.json(200, v)
+                .None => http.Response.json(500, ApiError { error: "failed to load recurring items" })
+            }
+        }
+        if route_id == 33u32 {
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<RecurringCreate>(raw_body)
+            let .Ok(rec_in) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid recurring item json" })
+            }
+            let created = try create_recurring(mut db, rec_in)
+            return match move created {
+                .Ok(item) => http.Response.json(201, item)
+                .Err(err) => write_error_response(move err)
+            }
+        }
+        if route_id == 34u32 {
+            let det: Option<i64> = try detect_recurring_candidates(mut db)
+            return match det {
+                .Some(n) => http.Response.json(200, RecurringDetectReport { detected: n })
+                .None => http.Response.json(500, ApiError { error: "failed to detect recurring items" })
+            }
+        }
+        if route_id == 35u32 {
+            let id_str = req.param(0) ?? ""
+            let .Some(rec_id) = (try std.num.parse_i64(id_str)).ok() else {
+                return http.Response.json(400, ApiError { error: "invalid recurring id" })
+            }
+            let del_res = try delete_recurring(mut db, rec_id)
+            return match del_res {
+                .Ok(true) => http.Response.json(200, DeletedResponse { deleted: true })
+                .Ok(false) => http.Response.json(404, ApiError { error: "recurring item not found" })
+                .Err(_) => http.Response.json(500, ApiError { error: "failed to delete recurring item" })
+            }
+        }
+        if route_id == 37u32 {
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<HoldingUpsert>(raw_body)
+            let .Ok(h_in) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid holding json" })
+            }
+            let saved = try upsert_holding(mut db, h_in, now_s)
+            return match move saved {
+                .Ok(h) => http.Response.json(200, h)
+                .Err(err) => write_error_response(move err)
+            }
+        }
+        if route_id == 38u32 {
+            let id_str = req.param(0) ?? ""
+            let .Some(h_id) = (try std.num.parse_i64(id_str)).ok() else {
+                return http.Response.json(400, ApiError { error: "invalid holding id" })
+            }
+            let del_res = try delete_holding(mut db, h_id)
+            return match del_res {
+                .Ok(true) => http.Response.json(200, DeletedResponse { deleted: true })
+                .Ok(false) => http.Response.json(404, ApiError { error: "holding not found" })
+                .Err(_) => http.Response.json(500, ApiError { error: "failed to delete holding" })
+            }
+        }
 
         let query = std.text.from_utf8_slice(req.query()) ?? ""
         route_get(mut db, path, query)
@@ -404,6 +513,9 @@ priv fn periodic_sync_loop(
 ) needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let interval_ns = interval_hours * 3600u64 * 1000000000u64
     while stop.recv_timeout(interval_ns) is .Err(.Timeout) {
+        if (try std.sys.Fs.lstat(simplefin_url_file)).is_err() {
+            continue
+        }
         let now_s = std.sys.Clock.wall().ns / 1000000000
         let opened = try open_db(db_path, now_s)
         let .Ok(db) = move opened else { continue }
@@ -451,6 +563,15 @@ pub fn run_server(
         simplefin_url_file: simplefin_url_file.clone(),
     }
 
+    let serve_opts = http.ServeOptions {
+        addr,
+        config: http.Config {
+            max_body: 16777216,
+            max_head: 65536,
+            max_headers: 128,
+        },
+    }
+
     if !simplefin_url_file.is_empty() && sync_interval_hours > 0u64 {
         std.sys.Stdio.write_out("SimpleFIN background sync enabled every ${sync_interval_hours}h\n")?
         let stop = std.sync.Channel.new<bool>(1)
@@ -459,7 +580,7 @@ pub fn run_server(
             let code = provide { ObolApp(cfg) } {
                 let served: Option<()> = try http.serve_with(
                     port,
-                    http.ServeOptions { addr },
+                    serve_opts,
                     |_ms: u64| -> http.TickAction { http.TickAction.Continue },
                 )
                 match served {
@@ -478,7 +599,7 @@ pub fn run_server(
     provide { ObolApp(cfg) } {
         let served: Option<()> = try http.serve_with(
             port,
-            http.ServeOptions { addr },
+            serve_opts,
             |_ms: u64| -> http.TickAction { http.TickAction.Continue },
         )
         match served {

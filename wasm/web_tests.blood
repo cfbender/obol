@@ -12,6 +12,9 @@ test "formatters escape html and format currency and dates" {
     assert format_compact_usd(125000000) == "$1.2M"
     assert format_short_date("2026-11-05") == "Nov 5"
     assert format_short_month("2026-11") == "Nov '26"
+    assert format_shares(10000000) == "10"
+    assert format_shares(12500000) == "12.5"
+    assert format_shares(123456) == "0.123456"
     assert parse_dollars_cents("-45.20") is .Some(-4520)
     assert parse_dollars_cents("$1,234.5") is .Some(123450)
     assert parse_dollars_cents("bad").is_none()
@@ -45,7 +48,7 @@ test "charts render valid svg for empty single and multi-point series" {
 test "reducer drives navigation filters inline category edit and split validation" {
     let s = AppState {}
     let boot = reduce_action(mut s, ActionInput { action: "init", path: "/", value: "corinth-obsidian" })
-    assert boot.requests.len() == 8
+    assert boot.requests.len() == 11
     assert boot.palette == "corinth-obsidian"
     assert boot.html.contains("Corinth Obsidian")
 
@@ -158,4 +161,74 @@ test "sync page shows reauth banner creates rules and uploads paypal csv" {
     let pp = reduce_action(mut s, ActionInput { action: "import_paypal_csv", value: "Date,Net\n12/15/2026,-9.99\n" })
     assert pp.requests.len() == 1
     assert pp.requests[0].path == "/api/v1/imports/paypal"
+}
+
+test "plan page edits budgets toggles rollover manages recurring and accounts shows holdings" {
+    let s = AppState {}
+    let _ = reduce_action(mut s, ActionInput { action: "init", path: "/plan" })
+    let b = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "budgets",
+        ok: true,
+        payload: "{\"month\":\"2026-12\",\"total_planned_cents\":60000,\"total_rollover_cents\":15000,\"total_available_cents\":75000,\"total_actual_cents\":42000,\"total_remaining_cents\":33000,\"items\":[{\"category_id\":3,\"group_name\":\"Food\",\"category_name\":\"Groceries\",\"kind\":\"expense\",\"rollover_enabled\":true,\"planned_cents\":60000,\"rollover_cents\":15000,\"available_cents\":75000,\"actual_cents\":42000,\"remaining_cents\":33000}]}",
+    })
+    assert b.html.contains("Groceries")
+    assert b.html.contains("$330.00")
+    assert b.html.contains("Dec &#39;26")
+
+    // Month switch requests previous month
+    let prev = reduce_action(mut s, ActionInput { action: "budget_prev_month" })
+    assert prev.requests.len() == 1
+    assert prev.requests[0].path == "/api/v1/budgets?month=2026-11"
+
+    // Inline budget edit emits PUT
+    let upd = reduce_action(mut s, ActionInput { action: "set_budget_amount", tx_id: 3, value: "650.00" })
+    assert upd.requests.len() == 1
+    assert upd.requests[0].method == "PUT"
+    assert upd.requests[0].path == "/api/v1/budgets/2026-11/3"
+
+    // Toggle rollover emits PUT with rollover_enabled
+    let roll = reduce_action(mut s, ActionInput { action: "toggle_budget_rollover", tx_id: 3, flag: false })
+    assert roll.requests.len() == 1
+    assert roll.requests[0].body.contains("false")
+
+    // Recurring validation & creation
+    let _ = reduce_action(mut s, ActionInput { action: "rec_name", value: "Fiber Internet" })
+    let _ = reduce_action(mut s, ActionInput { action: "rec_amount", value: "-79.99" })
+    let _ = reduce_action(mut s, ActionInput { action: "rec_due", value: "2027-01-05" })
+    let rec = reduce_action(mut s, ActionInput { action: "create_recurring" })
+    assert rec.requests.len() == 1
+    assert rec.requests[0].method == "POST"
+    assert rec.requests[0].path == "/api/v1/recurring"
+
+    // Detect recurring emits POST /api/v1/recurring/detect
+    let det = reduce_action(mut s, ActionInput { action: "detect_recurring" })
+    assert det.requests.len() == 1
+    assert det.requests[0].path == "/api/v1/recurring/detect"
+
+    // Holdings on /accounts
+    let _ = reduce_action(mut s, ActionInput { action: "navigate", path: "/accounts" })
+    let _ = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "accounts",
+        ok: true,
+        payload: "{\"total_assets_cents\":5000000,\"total_liabilities_cents\":0,\"net_worth_cents\":5000000,\"accounts\":[{\"id\":9,\"institution_name\":\"Schwab\",\"display_name\":\"Schwab Brokerage\",\"account_type\":\"investment\",\"current_balance_cents\":5000000,\"transaction_count\":2,\"snapshot_count\":2}]}",
+    })
+    let h_loaded = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "holdings",
+        ok: true,
+        payload: "{\"total_value_cents\":2800000,\"total_cost_basis_cents\":2400000,\"total_gain_cents\":400000,\"holdings\":[{\"id\":4,\"account_id\":9,\"account_name\":\"Schwab Brokerage\",\"symbol\":\"VTI\",\"name\":\"Vanguard Total Stock\",\"asset_class\":\"etf\",\"quantity_micros\":100000000,\"price_cents\":28000,\"value_cents\":2800000,\"cost_basis_cents\":2400000,\"gain_cents\":400000}]}",
+    })
+    assert h_loaded.html.contains("VTI")
+    assert h_loaded.html.contains("+$4,000.00")
+
+    let _ = reduce_action(mut s, ActionInput { action: "hold_account", value: "9" })
+    let _ = reduce_action(mut s, ActionInput { action: "hold_symbol", value: "VXUS" })
+    let _ = reduce_action(mut s, ActionInput { action: "hold_shares", value: "50.5" })
+    let _ = reduce_action(mut s, ActionInput { action: "hold_price", value: "64.00" })
+    let h_save = reduce_action(mut s, ActionInput { action: "save_holding" })
+    assert h_save.requests.len() == 1
+    assert h_save.requests[0].method == "POST"
+    assert h_save.requests[0].path == "/api/v1/holdings"
 }
