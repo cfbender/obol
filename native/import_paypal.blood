@@ -1,0 +1,162 @@
+namespace obol
+
+priv fn paypal_field(rec: csv.OwnedRecord, idx: Option<u64>) -> str fails { std.Malformed } {
+    let .Some(i) = idx else { return "" }
+    if i >= rec.len() { return "" }
+    std.text.from_utf8_slice(rec.field(i))?
+}
+
+/// Imports a PayPal Activity CSV export into SQLite using `Transaction ID` as
+/// stable external_id, then runs transfer pairing and enabled rules.
+pub fn import_paypal_csv(
+    mut db: bsqlite.Database,
+    data: [u8],
+    account_name: str,
+    now_s: i64,
+) -> ImportReport needs { std.sys.Fs } fails { bsqlite.Error, csv.Error, std.Malformed } {
+    let opts = csv.Options.rfc4180()
+    let start = csv.bom_len(data)
+    let cur = csv.Cursor.new(start, 1)
+    let rec = csv.OwnedRecord.new()
+
+    let .Some(_) = cur.next_record(data, opts, mut rec)? else {
+        return ImportReport {}
+    }
+
+    let col_date: Option<u64> = .None
+    let col_name: Option<u64> = .None
+    let col_type: Option<u64> = .None
+    let col_status: Option<u64> = .None
+    let col_currency: Option<u64> = .None
+    let col_gross: Option<u64> = .None
+    let col_net: Option<u64> = .None
+    let col_txid: Option<u64> = .None
+    let col_item: Option<u64> = .None
+    let col_note: Option<u64> = .None
+    let col_balance: Option<u64> = .None
+
+    for i in 0..rec.len() {
+        let h = std.text.ascii_lower_str(std.text.from_utf8_slice(rec.field(i))?.trim())
+        if h == "date" { col_date = .Some(i) }
+        else if h == "name" { col_name = .Some(i) }
+        else if h == "type" { col_type = .Some(i) }
+        else if h == "status" { col_status = .Some(i) }
+        else if h == "currency" { col_currency = .Some(i) }
+        else if h == "gross" { col_gross = .Some(i) }
+        else if h == "net" { col_net = .Some(i) }
+        else if h == "transaction id" { col_txid = .Some(i) }
+        else if h == "item title" || h == "subject" { col_item = .Some(i) }
+        else if h == "note" { col_note = .Some(i) }
+        else if h == "balance" { col_balance = .Some(i) }
+    }
+
+    if col_date.is_none() || (col_net.is_none() && col_gross.is_none()) {
+        fail std.Malformed { at: 0 }
+    }
+
+    let report = ImportReport {}
+    let acct_label = if account_name.trim().is_empty() { "PayPal" } else { account_name.trim() }
+    let txs: Vec<SyncTransaction> = []
+    let latest_bal: Option<i64> = .None
+    let latest_bal_date = ""
+
+    while cur.next_record(data, opts, mut rec)?.is_some() {
+        if rec.len() == 0 { continue }
+        report.rows_read = report.rows_read + 1
+
+        let status = std.text.ascii_lower_str(paypal_field(rec, col_status)?.trim())
+        if !status.is_empty() && status != "completed" {
+            report.rows_skipped = report.rows_skipped + 1
+            continue
+        }
+        let currency = std.text.ascii_lower_str(paypal_field(rec, col_currency)?.trim())
+        if !currency.is_empty() && currency != "usd" {
+            report.rows_skipped = report.rows_skipped + 1
+            continue
+        }
+
+        let raw_date = paypal_field(rec, col_date)?.trim()
+        let .Some(norm_date) = (try normalize_date(raw_date)).ok() else {
+            report.rows_skipped = report.rows_skipped + 1
+            continue
+        }
+
+        let net_s = paypal_field(rec, col_net)?.trim()
+        let gross_s = paypal_field(rec, col_gross)?.trim()
+        let amt_s = if !net_s.is_empty() { net_s } else { gross_s }
+        let .Some(amt_cents) = (try parse_cents(amt_s)).ok() else {
+            report.rows_skipped = report.rows_skipped + 1
+            continue
+        }
+        if amt_cents == 0 {
+            report.rows_skipped = report.rows_skipped + 1
+            continue
+        }
+
+        let bal_s = paypal_field(rec, col_balance)?.trim()
+        if !bal_s.is_empty() {
+            if (try parse_cents(bal_s)).ok() is .Some(b) {
+                if latest_bal_date.is_empty() || norm_date >= latest_bal_date {
+                    latest_bal = .Some(b)
+                    latest_bal_date = norm_date.clone()
+                }
+            }
+        }
+
+        let name = paypal_field(rec, col_name)?.trim()
+        let kind = paypal_field(rec, col_type)?.trim()
+        let txid = paypal_field(rec, col_txid)?.trim()
+        let item = paypal_field(rec, col_item)?.trim()
+        let note = paypal_field(rec, col_note)?.trim()
+
+        let merch = if !name.is_empty() { name.clone() }
+            else if !kind.is_empty() { kind.clone() }
+            else { "PayPal Activity" }
+        let raw_desc = if !kind.is_empty() && kind != merch { "$merch ($kind)" } else { merch.clone() }
+        let notes = ""
+        if !item.is_empty() { notes.push(item) }
+        if !note.is_empty() {
+            if !notes.is_empty() { notes.push(" - ") }
+            notes.push(note)
+        }
+
+        let ext_id = if !txid.is_empty() { "paypal:$txid" } else { "" }
+        txs.push(SyncTransaction {
+            external_id: move ext_id,
+            date: norm_date.clone(),
+            posted_date: move norm_date,
+            authorized_date: "",
+            amount_cents: amt_cents,
+            merchant_name: move merch,
+            raw_description: move raw_desc,
+            notes: move notes,
+            is_pending: false,
+            import_source: "paypal_csv",
+        })
+    }
+
+    let before_accts = cell_i64(db.query("SELECT COUNT(*) FROM accounts")?, 0, 0)?
+    let batch = SyncBatch {
+        provider: "manual",
+        accounts: [SyncAccount {
+            institution_external_id: "paypal_csv",
+            institution_name: "PayPal",
+            institution_domain: "paypal.com",
+            external_id: "paypal:${std.text.ascii_lower_str(acct_label)}",
+            name: acct_label.clone(),
+            account_type: "checking",
+            currency: "USD",
+            balance_cents: latest_bal,
+            available_balance_cents: .None,
+            balance_date: move latest_bal_date,
+            transactions: move txs,
+        }],
+        errors: [],
+    }
+    let sync_rep = reconcile_batch(mut db, batch, now_s)?
+    let after_accts = cell_i64(db.query("SELECT COUNT(*) FROM accounts")?, 0, 0)?
+    report.rows_added = sync_rep.tx_added
+    report.rows_skipped = report.rows_skipped + sync_rep.tx_updated
+    report.accounts_created = if after_accts > before_accts { after_accts - before_accts } else { 0 }
+    report
+}

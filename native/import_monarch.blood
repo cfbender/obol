@@ -15,7 +15,7 @@ priv fn rec_field_str(rec: csv.OwnedRecord, idx: Option<u64>) -> str fails { std
     std.text.from_utf8_slice(rec.field(i))?
 }
 
-priv fn infer_account_type(name: str) -> str {
+pub fn infer_account_type(name: str) -> str {
     let low = std.text.ascii_lower_str(name)
     if low.contains("hsa") { return "hsa" }
     if low.contains("401k") || low.contains("401(k)") || low.contains("ira") || low.contains("vanguardplan") || low.contains("retirement") {

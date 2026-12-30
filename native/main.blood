@@ -7,8 +7,13 @@ Usage:
   obol init <db>
   obol import-monarch-tx <db> <transactions.csv>
   obol import-monarch-balances <db> <balances.csv> [--account NAME] [--negate]
+  obol import-paypal <db> <paypal.csv> [--account PayPal]
+  obol simplefin-claim <access-url-file> [setup-token]
+  obol sync <db> [--access-url-file PATH] [--days 30]
+  obol rules-apply <db>
   obol summary <db>
   obol serve <db> [--host 127.0.0.1] [--port 8080] [--public-origin URL] [--static-dir DIR]
+                  [--simplefin-url-file PATH] [--sync-interval-hours 12]
 "#
 }
 
@@ -111,6 +116,153 @@ priv fn cmd_import_balances(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Cl
     }
 }
 
+priv fn cmd_import_paypal(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("Usage: obol import-paypal <db> <paypal.csv> [--account NAME]")
+        return 2
+    }
+    let db_path = args[1]
+    let csv_path = args[2]
+    let acct_name = "PayPal"
+    let i = 3u64
+    while i < args.len() {
+        if args[i] == "--account" && i + 1 < args.len() {
+            acct_name = args[i + 1].clone()
+            i = i + 2
+        } else {
+            std.sys.Stdio.eprintln("Unknown flag: ${args[i]}")
+            return 2
+        }
+    }
+
+    let raw_res = try std.sys.Fs.read(csv_path)
+    let .Ok(raw) = move raw_res else {
+        std.sys.Stdio.eprintln("Could not read CSV file: $csv_path")
+        return 1
+    }
+    let now_s = now_unix_s()
+    let db_res = try open_db(db_path, now_s)
+    let .Ok(db) = move db_res else {
+        std.sys.Stdio.eprintln("Failed to open database: $db_path")
+        return 1
+    }
+    defer db.close()
+
+    let imp: Option<ImportReport> = try import_paypal_csv(mut db, raw.view_of(), acct_name, now_s)
+    match imp {
+        .Some(rep) => {
+            std.sys.Stdio.write_out(
+                "Imported PayPal CSV: read=${rep.rows_read} added=${rep.rows_added} skipped=${rep.rows_skipped} accounts_created=${rep.accounts_created}\n",
+            )?
+            0
+        }
+        .None => {
+            std.sys.Stdio.eprintln("Failed to import PayPal CSV from $csv_path")
+            1
+        }
+    }
+}
+
+priv fn cmd_simplefin_claim(args: Vec<str>) -> u8 needs { OpenSSL, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 || args.len() > 3 {
+        std.sys.Stdio.eprintln("Usage: obol simplefin-claim <access-url-file> [setup-token]")
+        return 2
+    }
+    let out_path = args[1]
+    let token = if args.len() == 3 {
+        args[2].clone()
+    } else {
+        std.sys.Env.var("OBOL_SIMPLEFIN_SETUP_TOKEN") ?? ""
+    }
+    defer { std.text.zeroize(mut token) }
+    if token.trim().is_empty() {
+        std.sys.Stdio.eprintln("Provide a SimpleFIN setup token as argument or OBOL_SIMPLEFIN_SETUP_TOKEN")
+        return 2
+    }
+    match claim_simplefin_token(token, out_path, "", false) {
+        .Ok(_) => {
+            std.sys.Stdio.write_out("Claimed SimpleFIN Access URL and wrote secret file $out_path (mode 0600)\n")?
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("SimpleFIN claim failed: $msg")
+            1
+        }
+    }
+}
+
+priv fn cmd_sync(args: Vec<str>) -> u8 needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: obol sync <db> [--access-url-file PATH] [--days 30]")
+        return 2
+    }
+    let db_path = args[1]
+    let url_file = std.sys.Env.var("OBOL_SIMPLEFIN_URL_FILE") ?? ""
+    let days: i64 = 30
+    let i = 2u64
+    while i < args.len() {
+        if args[i] == "--access-url-file" && i + 1 < args.len() {
+            url_file = args[i + 1].clone()
+            i = i + 2
+        } else if args[i] == "--days" && i + 1 < args.len() {
+            days = (try std.num.parse_i64(args[i + 1])).ok() ?? 30
+            i = i + 2
+        } else {
+            std.sys.Stdio.eprintln("Unknown flag: ${args[i]}")
+            return 2
+        }
+    }
+    if url_file.trim().is_empty() {
+        std.sys.Stdio.eprintln("Provide --access-url-file or set OBOL_SIMPLEFIN_URL_FILE")
+        return 2
+    }
+    let now_s = now_unix_s()
+    let db_res = try open_db(db_path, now_s)
+    let .Ok(db) = move db_res else {
+        std.sys.Stdio.eprintln("Failed to open database: $db_path")
+        return 1
+    }
+    defer db.close()
+
+    match sync_simplefin_from_file(mut db, url_file, days, now_s, "", false) {
+        .Ok(rep) => {
+            std.sys.Stdio.write_out(
+                "SimpleFIN sync (${rep.status}): accounts=${rep.accounts_seen} added=${rep.tx_added} updated=${rep.tx_updated} pending_matched=${rep.pending_matched} transfers_paired=${rep.transfers_paired} rules_applied=${rep.rules_applied}\n",
+            )?
+            for err in rep.errors {
+                std.sys.Stdio.eprintln("  warning: $err")
+            }
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("SimpleFIN sync failed: $msg")
+            1
+        }
+    }
+}
+
+priv fn cmd_rules_apply(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let now_s = now_unix_s()
+    let db_res = try open_db(db_path, now_s)
+    let .Ok(db) = move db_res else {
+        std.sys.Stdio.eprintln("Failed to open database: $db_path")
+        return 1
+    }
+    defer db.close()
+
+    let updated: Option<i64> = try apply_rules(mut db, now_s)
+    match updated {
+        .Some(n) => {
+            std.sys.Stdio.write_out("Applied rules: $n transactions updated\n")?
+            0
+        }
+        .None => {
+            std.sys.Stdio.eprintln("Failed to apply rules")
+            1
+        }
+    }
+}
+
 priv fn cmd_summary(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let db_res = try open_db(db_path, now_unix_s())
     let .Ok(db) = move db_res else {
@@ -144,9 +296,9 @@ priv fn cmd_summary(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.s
     0
 }
 
-priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+priv fn cmd_serve(args: Vec<str>) -> u8 needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.tasks.Tasks } fails { std.sys.IoError } {
     if args.len() < 2 {
-        std.sys.Stdio.eprintln("Usage: obol serve <db> [--host 127.0.0.1] [--port 8080] [--public-origin URL] [--static-dir DIR]")
+        std.sys.Stdio.eprintln("Usage: obol serve <db> [--host 127.0.0.1] [--port 8080] [--public-origin URL] [--static-dir DIR] [--simplefin-url-file PATH] [--sync-interval-hours 12]")
         return 2
     }
     let db_path = args[1]
@@ -154,6 +306,8 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys
     let port = 8080u16
     let public_origin = std.sys.Env.var("OBOL_PUBLIC_URL") ?? ""
     let static_dir = std.sys.Env.var("OBOL_STATIC_DIR") ?? "./wasm/dist"
+    let simplefin_url_file = std.sys.Env.var("OBOL_SIMPLEFIN_URL_FILE") ?? ""
+    let sync_interval_hours = (try std.num.parse_u64(std.sys.Env.var("OBOL_SYNC_INTERVAL_HOURS") ?? "12")).ok() ?? 12u64
     let i = 2u64
     while i < args.len() {
         if args[i] == "--host" && i + 1 < args.len() {
@@ -173,38 +327,63 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys
         } else if args[i] == "--static-dir" && i + 1 < args.len() {
             static_dir = args[i + 1].clone()
             i = i + 2
+        } else if args[i] == "--simplefin-url-file" && i + 1 < args.len() {
+            simplefin_url_file = args[i + 1].clone()
+            i = i + 2
+        } else if args[i] == "--sync-interval-hours" && i + 1 < args.len() {
+            sync_interval_hours = (try std.num.parse_u64(args[i + 1])).ok() ?? 12u64
+            i = i + 2
         } else {
             std.sys.Stdio.eprintln("Unknown flag: ${args[i]}")
             return 2
         }
     }
-    run_server(db_path, host, port, public_origin, static_dir)?
+    run_server(db_path, host, port, public_origin, static_dir, simplefin_url_file, sync_interval_hours)?
 }
 
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
-    let args = std.os.args()
-    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-        std.sys.Stdio.write_out(usage())?
-        return 0
+    provide { OpenSSL, std.tasks.PoolTasks } {
+        if OpenSSL.init() != 1 {
+            std.sys.Stdio.eprintln("Cannot initialize OpenSSL")
+            return 1
+        }
+        let args = std.os.args()
+        if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+            std.sys.Stdio.write_out(usage())?
+            return 0
+        }
+        if args[0] == "init" {
+            if args.len() != 2 { std.sys.Stdio.eprintln("Usage: obol init <db>"); return 2 }
+            return cmd_init(args[1])?
+        }
+        if args[0] == "import-monarch-tx" {
+            if args.len() != 3 { std.sys.Stdio.eprintln("Usage: obol import-monarch-tx <db> <transactions.csv>"); return 2 }
+            return cmd_import_tx(args[1], args[2])?
+        }
+        if args[0] == "import-monarch-balances" {
+            return cmd_import_balances(args)?
+        }
+        if args[0] == "import-paypal" {
+            return cmd_import_paypal(args)?
+        }
+        if args[0] == "simplefin-claim" {
+            return cmd_simplefin_claim(args)?
+        }
+        if args[0] == "sync" {
+            return cmd_sync(args)?
+        }
+        if args[0] == "rules-apply" {
+            if args.len() != 2 { std.sys.Stdio.eprintln("Usage: obol rules-apply <db>"); return 2 }
+            return cmd_rules_apply(args[1])?
+        }
+        if args[0] == "summary" {
+            if args.len() != 2 { std.sys.Stdio.eprintln("Usage: obol summary <db>"); return 2 }
+            return cmd_summary(args[1])?
+        }
+        if args[0] == "serve" {
+            return cmd_serve(args)?
+        }
+        std.sys.Stdio.eprintln("Unknown command: ${args[0]}\n${usage()}")
+        2
     }
-    if args[0] == "init" {
-        if args.len() != 2 { std.sys.Stdio.eprintln("Usage: obol init <db>"); return 2 }
-        return cmd_init(args[1])?
-    }
-    if args[0] == "import-monarch-tx" {
-        if args.len() != 3 { std.sys.Stdio.eprintln("Usage: obol import-monarch-tx <db> <transactions.csv>"); return 2 }
-        return cmd_import_tx(args[1], args[2])?
-    }
-    if args[0] == "import-monarch-balances" {
-        return cmd_import_balances(args)?
-    }
-    if args[0] == "summary" {
-        if args.len() != 2 { std.sys.Stdio.eprintln("Usage: obol summary <db>"); return 2 }
-        return cmd_summary(args[1])?
-    }
-    if args[0] == "serve" {
-        return cmd_serve(args)?
-    }
-    std.sys.Stdio.eprintln("Unknown command: ${args[0]}\n${usage()}")
-    2
 }

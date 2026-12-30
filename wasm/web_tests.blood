@@ -45,7 +45,7 @@ test "charts render valid svg for empty single and multi-point series" {
 test "reducer drives navigation filters inline category edit and split validation" {
     let s = AppState {}
     let boot = reduce_action(mut s, ActionInput { action: "init", path: "/", value: "corinth-obsidian" })
-    assert boot.requests.len() == 6
+    assert boot.requests.len() == 8
     assert boot.palette == "corinth-obsidian"
     assert boot.html.contains("Corinth Obsidian")
 
@@ -123,4 +123,39 @@ test "palette switcher and failed load error retry states work" {
     let retried = reduce_action(mut s, ActionInput { action: "retry_load" })
     assert retried.requests.len() == 1
     assert retried.requests[0].kind == "accounts"
+}
+
+test "sync page shows reauth banner creates rules and uploads paypal csv" {
+    let s = AppState {}
+    let _ = reduce_action(mut s, ActionInput { action: "init", path: "/" })
+    let st = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "sync_status",
+        ok: true,
+        payload: "{\"simplefin_configured\":true,\"institutions\":[{\"id\":1,\"provider\":\"simplefin\",\"name\":\"Optum Bank\",\"domain\":\"optumbank.com\",\"status\":\"needs_reauth\",\"last_synced_at\":1798502400,\"last_error\":\"MFA expired\",\"account_count\":1}],\"recent_runs\":[]}",
+    })
+    assert st.html.contains("Optum Bank needs attention")
+    assert st.html.contains("MFA expired")
+
+    let nav = reduce_action(mut s, ActionInput { action: "navigate", path: "/sync" })
+    assert nav.push_url == "/sync"
+    assert nav.html.contains("Sync now")
+    assert nav.html.contains("Needs reauth")
+
+    // Rule validation & creation
+    let bad = reduce_action(mut s, ActionInput { action: "create_rule" })
+    assert bad.requests.is_empty()
+    assert bad.html.contains("Enter a merchant keyword")
+
+    let _ = reduce_action(mut s, ActionInput { action: "rule_match_merchant", value: "grumpy" })
+    let _ = reduce_action(mut s, ActionInput { action: "rule_set_merchant", value: "Café Grumpy" })
+    let created = reduce_action(mut s, ActionInput { action: "create_rule" })
+    assert created.requests.len() == 1
+    assert created.requests[0].method == "POST"
+    assert created.requests[0].path == "/api/v1/rules"
+
+    // PayPal CSV upload emits POST /api/v1/imports/paypal
+    let pp = reduce_action(mut s, ActionInput { action: "import_paypal_csv", value: "Date,Net\n12/15/2026,-9.99\n" })
+    assert pp.requests.len() == 1
+    assert pp.requests[0].path == "/api/v1/imports/paypal"
 }

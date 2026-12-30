@@ -167,6 +167,106 @@ pub struct SplitsPutPayload {
     pub splits: Vec<SplitItemPayload>,
 }
 
+@derive(std.Json)
+pub struct InstitutionStatusView {
+    pub id: i64 = 0,
+    pub provider: str = "",
+    pub name: str = "",
+    pub domain: str = "",
+    pub status: str = "",
+    pub last_synced_at: i64 = 0,
+    pub last_error: str = "",
+    pub account_count: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct SyncRunView {
+    pub id: i64 = 0,
+    pub provider: str = "",
+    pub started_at: i64 = 0,
+    pub finished_at: i64 = 0,
+    pub status: str = "",
+    pub accounts_seen: i64 = 0,
+    pub tx_added: i64 = 0,
+    pub tx_updated: i64 = 0,
+    pub error_message: str = "",
+}
+
+@derive(std.Json)
+pub struct SyncStatusView {
+    pub simplefin_configured: bool = false,
+    pub institutions: Vec<InstitutionStatusView> = [],
+    pub recent_runs: Vec<SyncRunView> = [],
+}
+
+@derive(std.Json)
+pub struct RuleView {
+    pub id: i64 = 0,
+    pub priority: i64 = 100,
+    pub enabled: bool = true,
+    pub match_merchant_contains: str = "",
+    pub match_account_id: i64 = 0,
+    pub match_account_name: str = "",
+    pub set_merchant_name: str = "",
+    pub set_category_id: i64 = 0,
+    pub set_category_name: str = "",
+    pub stop_on_match: bool = true,
+}
+
+@derive(std.Json)
+pub struct RulesListView {
+    pub rules: Vec<RuleView> = [],
+}
+
+@derive(std.Json)
+pub struct RuleCreatePayload {
+    pub priority: i64 = 100,
+    pub enabled: bool = true,
+    pub match_merchant_contains: str = "",
+    pub match_account_id: Option<i64> = .None,
+    pub set_merchant_name: str = "",
+    pub set_category_id: Option<i64> = .None,
+    pub stop_on_match: bool = true,
+}
+
+@derive(std.Json)
+pub struct PaypalUploadPayload {
+    pub csv: str = "",
+    pub account_name: str = "PayPal",
+}
+
+@derive(std.Json)
+pub struct SyncReportView {
+    pub status: str = "",
+    pub accounts_seen: i64 = 0,
+    pub tx_added: i64 = 0,
+    pub tx_updated: i64 = 0,
+    pub pending_matched: i64 = 0,
+    pub transfers_paired: i64 = 0,
+    pub rules_applied: i64 = 0,
+}
+
+@derive(Copy, std.Json)
+pub struct ImportReportView {
+    pub rows_read: i64 = 0,
+    pub rows_added: i64 = 0,
+    pub rows_skipped: i64 = 0,
+}
+
+@derive(Copy, std.Json)
+pub struct RulesApplyView {
+    pub transactions_updated: i64 = 0,
+}
+
+pub struct RuleDraft {
+    pub priority_text: str = "50",
+    pub match_merchant: str = "",
+    pub match_account_id: i64 = 0,
+    pub set_merchant: str = "",
+    pub set_category_id: i64 = 0,
+    pub error: str = "",
+}
+
 pub struct AppState {
     pub route: str = "/",
     pub palette: str = "attic-vellum",
@@ -178,6 +278,10 @@ pub struct AppState {
     pub cashflow: CashflowResponse = CashflowResponse {},
     pub transactions: TransactionsResponse = TransactionsResponse {},
     pub review_queue: TransactionsResponse = TransactionsResponse {},
+    pub sync_status: SyncStatusView = SyncStatusView {},
+    pub rules: RulesListView = RulesListView {},
+    pub rule_draft: RuleDraft = RuleDraft {},
+    pub syncing: bool = false,
     pub filter_search: str = "",
     pub filter_account_id: i64 = 0,
     pub filter_category_id: i64 = 0,
@@ -193,11 +297,14 @@ pub struct AppState {
     pub transactions_error: str = "",
     pub charts_error: str = "",
     pub review_error: str = "",
+    pub sync_error: str = "",
+    pub rules_error: str = "",
 }
 
 priv fn normalize_route(path: str) -> str {
     if path == "/accounts" { return "/accounts" }
     if path == "/transactions" { return "/transactions" }
+    if path == "/sync" { return "/sync" }
     "/"
 }
 
@@ -249,6 +356,8 @@ priv fn queue_initial_fetches(s: AppState, mut f: FrameOutput) {
     f.requests.push(HttpCommand { kind: "net_worth", method: "GET", path: "/api/v1/net-worth" })
     f.requests.push(HttpCommand { kind: "cashflow", method: "GET", path: "/api/v1/cashflow" })
     f.requests.push(HttpCommand { kind: "review", method: "GET", path: "/api/v1/transactions?needs_review=true&limit=25" })
+    f.requests.push(HttpCommand { kind: "sync_status", method: "GET", path: "/api/v1/sync/status" })
+    f.requests.push(HttpCommand { kind: "rules", method: "GET", path: "/api/v1/rules" })
     queue_tx_fetch(s, mut f)
 }
 
@@ -335,7 +444,14 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
         } else if a.kind == "review" {
             s.review_error = move msg
             s.loaded = true
+        } else if a.kind == "sync_status" {
+            s.sync_error = move msg
+            s.loaded = true
+        } else if a.kind == "rules" {
+            s.rules_error = move msg
+            s.loaded = true
         } else {
+            if a.kind == "sync_run" { s.syncing = false }
             s.flash = msg.clone()
             s.flash_error = true
             if s.editor is .Some(orig) {
@@ -395,6 +511,52 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
             s.review_error = "Could not parse review queue"
         }
         s.loaded = true
+    } else if a.kind == "sync_status" {
+        if (try std.json.decode<SyncStatusView>(a.payload)).ok() is .Some(v) {
+            s.sync_status = move v
+            s.sync_error = ""
+        } else {
+            s.sync_error = "Could not parse sync status"
+        }
+        s.loaded = true
+    } else if a.kind == "rules" {
+        if (try std.json.decode<RulesListView>(a.payload)).ok() is .Some(v) {
+            s.rules = move v
+            s.rules_error = ""
+        } else {
+            s.rules_error = "Could not parse rules list"
+        }
+        s.loaded = true
+    } else if a.kind == "sync_run" {
+        s.syncing = false
+        if (try std.json.decode<SyncReportView>(a.payload)).ok() is .Some(rep) {
+            s.flash = "Sync complete: ${rep.tx_added} added, ${rep.tx_updated} updated"
+            s.flash_error = false
+            queue_initial_fetches(s, mut f)
+        }
+    } else if a.kind == "paypal_import" {
+        if (try std.json.decode<ImportReportView>(a.payload)).ok() is .Some(rep) {
+            s.flash = "PayPal CSV imported: ${rep.rows_added} added, ${rep.rows_skipped} skipped"
+            s.flash_error = false
+            queue_initial_fetches(s, mut f)
+        }
+    } else if a.kind == "rule_create" {
+        s.rule_draft = RuleDraft {}
+        s.flash = "Rule added"
+        s.flash_error = false
+        f.requests.push(HttpCommand { kind: "rules", method: "GET", path: "/api/v1/rules" })
+    } else if a.kind == "rule_delete" {
+        s.flash = "Rule deleted"
+        s.flash_error = false
+        f.requests.push(HttpCommand { kind: "rules", method: "GET", path: "/api/v1/rules" })
+    } else if a.kind == "rules_apply" {
+        if (try std.json.decode<RulesApplyView>(a.payload)).ok() is .Some(rep) {
+            s.flash = "Applied rules to ${rep.transactions_updated} transactions"
+            s.flash_error = false
+            queue_tx_fetch(s, mut f)
+            f.requests.push(HttpCommand { kind: "cashflow", method: "GET", path: "/api/v1/cashflow" })
+            f.requests.push(HttpCommand { kind: "review", method: "GET", path: "/api/v1/transactions?needs_review=true&limit=25" })
+        }
     } else if a.kind == "patch_tx" || a.kind == "put_splits" {
         if (try std.json.decode<TransactionView>(a.payload)).ok() is .Some(updated) {
             replace_tx_in_list(mut s.transactions.transactions, updated)
@@ -477,9 +639,88 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
             queue_tx_fetch(s, mut f)
             queued = true
         }
+        if !s.sync_error.is_empty() {
+            s.sync_error = ""
+            f.requests.push(HttpCommand { kind: "sync_status", method: "GET", path: "/api/v1/sync/status" })
+            queued = true
+        }
+        if !s.rules_error.is_empty() {
+            s.rules_error = ""
+            f.requests.push(HttpCommand { kind: "rules", method: "GET", path: "/api/v1/rules" })
+            queued = true
+        }
         if !queued {
             queue_initial_fetches(s, mut f)
         }
+    } else if a.action == "trigger_sync" {
+        if !s.syncing {
+            s.syncing = true
+            f.requests.push(HttpCommand {
+                kind: "sync_run",
+                method: "POST",
+                path: "/api/v1/sync/run",
+                body: "{\"days\":30}",
+            })
+        }
+    } else if a.action == "import_paypal_csv" {
+        if !a.value.trim().is_empty() {
+            f.requests.push(HttpCommand {
+                kind: "paypal_import",
+                method: "POST",
+                path: "/api/v1/imports/paypal",
+                body: std.json.encode(PaypalUploadPayload { csv: a.value.clone(), account_name: "PayPal" }),
+            })
+        }
+    } else if a.action == "rule_priority" {
+        s.rule_draft.priority_text = a.value.clone()
+    } else if a.action == "rule_match_merchant" {
+        s.rule_draft.match_merchant = a.value.clone()
+    } else if a.action == "rule_match_account" {
+        s.rule_draft.match_account_id = (try std.num.parse_i64(a.value)).ok() ?? 0
+    } else if a.action == "rule_set_merchant" {
+        s.rule_draft.set_merchant = a.value.clone()
+    } else if a.action == "rule_set_category" {
+        s.rule_draft.set_category_id = (try std.num.parse_i64(a.value)).ok() ?? 0
+    } else if a.action == "create_rule" {
+        let m = s.rule_draft.match_merchant.trim()
+        let sm = s.rule_draft.set_merchant.trim()
+        if m.is_empty() && s.rule_draft.match_account_id <= 0 {
+            s.rule_draft.error = "Enter a merchant keyword or choose an account to match"
+        } else if sm.is_empty() && s.rule_draft.set_category_id <= 0 {
+            s.rule_draft.error = "Choose a category or enter a replacement merchant name"
+        } else {
+            s.rule_draft.error = ""
+            let prio = (try std.num.parse_i64(s.rule_draft.priority_text.trim())).ok() ?? 50
+            let acct_opt: Option<i64> = if s.rule_draft.match_account_id > 0 { .Some(s.rule_draft.match_account_id) } else { .None }
+            let cat_opt: Option<i64> = if s.rule_draft.set_category_id > 0 { .Some(s.rule_draft.set_category_id) } else { .None }
+            f.requests.push(HttpCommand {
+                kind: "rule_create",
+                method: "POST",
+                path: "/api/v1/rules",
+                body: std.json.encode(RuleCreatePayload {
+                    priority: prio,
+                    enabled: true,
+                    match_merchant_contains: m,
+                    match_account_id: acct_opt,
+                    set_merchant_name: sm,
+                    set_category_id: cat_opt,
+                    stop_on_match: true,
+                }),
+            })
+        }
+    } else if a.action == "delete_rule" {
+        f.requests.push(HttpCommand {
+            kind: "rule_delete",
+            method: "DELETE",
+            path: "/api/v1/rules/${a.tx_id}",
+        })
+    } else if a.action == "apply_rules" {
+        f.requests.push(HttpCommand {
+            kind: "rules_apply",
+            method: "POST",
+            path: "/api/v1/rules/apply",
+            body: "{}",
+        })
     } else if a.action == "open_account" {
         s.filter_account_id = a.tx_id
         s.filter_category_id = 0

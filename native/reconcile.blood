@@ -1,0 +1,948 @@
+namespace obol
+
+pub struct SyncTransaction {
+    pub external_id: str = "",
+    pub date: str = "",
+    pub posted_date: str = "",
+    pub authorized_date: str = "",
+    pub amount_cents: i64 = 0,
+    pub merchant_name: str = "",
+    pub raw_description: str = "",
+    pub notes: str = "",
+    pub is_pending: bool = false,
+    pub import_source: str = "simplefin",
+}
+
+pub struct SyncAccount {
+    pub institution_external_id: str = "",
+    pub institution_name: str = "",
+    pub institution_domain: str = "",
+    pub external_id: str = "",
+    pub name: str = "",
+    pub account_type: str = "other",
+    pub currency: str = "USD",
+    pub balance_cents: Option<i64> = .None,
+    pub available_balance_cents: Option<i64> = .None,
+    pub balance_date: str = "",
+    pub transactions: Vec<SyncTransaction> = [],
+}
+
+pub struct SyncBatch {
+    pub provider: str = "simplefin",
+    pub accounts: Vec<SyncAccount> = [],
+    pub errors: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct SyncReport {
+    pub status: str = "ok",
+    pub accounts_seen: i64 = 0,
+    pub tx_added: i64 = 0,
+    pub tx_updated: i64 = 0,
+    pub pending_matched: i64 = 0,
+    pub transfers_paired: i64 = 0,
+    pub rules_applied: i64 = 0,
+    pub errors: Vec<str> = [],
+}
+
+@derive(std.Json)
+pub struct RuleSummary {
+    pub id: i64,
+    pub priority: i64,
+    pub enabled: bool,
+    pub match_merchant_contains: str,
+    pub match_account_id: i64,
+    pub match_account_name: str,
+    pub match_min_cents: Option<i64>,
+    pub match_max_cents: Option<i64>,
+    pub set_merchant_name: str,
+    pub set_category_id: i64,
+    pub set_category_name: str,
+    pub set_hidden: Option<bool>,
+    pub stop_on_match: bool,
+}
+
+@derive(std.Json)
+pub struct RulesResponse {
+    pub rules: Vec<RuleSummary>,
+}
+
+@derive(std.Json)
+pub struct RuleCreate {
+    pub priority: i64 = 100,
+    pub enabled: bool = true,
+    pub match_merchant_contains: str = "",
+    pub match_account_id: Option<i64> = .None,
+    pub match_min_cents: Option<i64> = .None,
+    pub match_max_cents: Option<i64> = .None,
+    pub set_merchant_name: str = "",
+    pub set_category_id: Option<i64> = .None,
+    pub set_hidden: Option<bool> = .None,
+    pub stop_on_match: bool = true,
+}
+
+@derive(Copy, std.Json)
+pub struct RulesApplyReport {
+    pub transactions_updated: i64,
+}
+
+@derive(std.Json)
+pub struct InstitutionStatus {
+    pub id: i64,
+    pub provider: str,
+    pub name: str,
+    pub domain: str,
+    pub status: str,
+    pub last_synced_at: i64,
+    pub last_error: str,
+    pub account_count: i64,
+}
+
+@derive(std.Json)
+pub struct SyncRunSummary {
+    pub id: i64,
+    pub provider: str,
+    pub started_at: i64,
+    pub finished_at: i64,
+    pub status: str,
+    pub accounts_seen: i64,
+    pub tx_added: i64,
+    pub tx_updated: i64,
+    pub error_message: str,
+}
+
+@derive(std.Json)
+pub struct SyncStatusResponse {
+    pub simplefin_configured: bool,
+    pub institutions: Vec<InstitutionStatus>,
+    pub recent_runs: Vec<SyncRunSummary>,
+}
+
+priv fn abs_i64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn opt_text(s: str) -> bsqlite.OwnedVal {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(trimmed) }
+}
+
+priv fn opt_i64_val(v: Option<i64>) -> bsqlite.OwnedVal {
+    match v {
+        .Some(n) => bsqlite.OwnedVal.Int(n)
+        .None => bsqlite.OwnedVal.Null
+    }
+}
+
+priv fn cell_opt_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> Option<i64> fails { bsqlite.Error } {
+    let .Some(v) = rows.cell(row, col) else { fail bsqlite.Error.Corrupt }
+    match v {
+        .Int(n) => .Some(n)
+        .Null => .None
+        _ => fail bsqlite.Error.Corrupt
+    }
+}
+
+priv fn find_institution_error(errors: Vec<str>, name: str, domain: str) -> Option<(str, str)> {
+    let low_name = std.text.ascii_lower_str(name.trim())
+    let low_domain = std.text.ascii_lower_str(domain.trim())
+    for err in errors {
+        let low = std.text.ascii_lower_str(err)
+        let matches_name = !low_name.is_empty() && low.contains(low_name)
+        let matches_domain = !low_domain.is_empty() && low.contains(low_domain)
+        if matches_name || matches_domain {
+            let needs_auth = low.contains("auth") || low.contains("attention") || low.contains("credential") || low.contains("mfa") || low.contains("reconnect")
+            let status = if needs_auth { "needs_reauth" } else { "error" }
+            return .Some((status, err.clone()))
+        }
+    }
+    .None
+}
+
+priv fn upsert_sync_institution(
+    mut db: bsqlite.Database,
+    provider: str,
+    acct: SyncAccount,
+    errors: Vec<str>,
+    now_s: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let ext_id = acct.institution_external_id
+    let name = acct.institution_name
+    let domain = acct.institution_domain
+    let clean_name = if name.trim().is_empty() {
+        if !domain.trim().is_empty() { domain.trim() } else { "Connected Institution" }
+    } else {
+        name.trim()
+    }
+    let clean_ext = if ext_id.trim().is_empty() {
+        std.text.ascii_lower_str(clean_name)
+    } else {
+        ext_id.trim()
+    }
+    let status = "healthy"
+    let last_err = ""
+    if find_institution_error(errors, clean_name, domain) is .Some((st, msg)) {
+        status = st
+        last_err = msg
+    }
+
+    let existing = db.query_params(
+        "SELECT id FROM institutions WHERE provider = ? AND external_id = ? LIMIT 1",
+        [bsqlite.OwnedVal.text(provider), bsqlite.OwnedVal.text(clean_ext)],
+    )?
+    if !existing.is_empty() {
+        let id = cell_i64(existing, 0, 0)?
+        let _ = db.exec_params(
+            "UPDATE institutions SET name = ?, domain = COALESCE(?, domain), status = ?, last_synced_at = ?, last_error = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.text(clean_name),
+                opt_text(domain),
+                bsqlite.OwnedVal.text(status),
+                bsqlite.OwnedVal.Int(now_s),
+                opt_text(last_err),
+                bsqlite.OwnedVal.Int(id),
+            ],
+        )?
+        return id
+    }
+
+    let _ = db.exec_params(
+        "INSERT INTO institutions (provider, external_id, name, domain, status, last_synced_at, last_error, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(provider),
+            bsqlite.OwnedVal.text(clean_ext),
+            bsqlite.OwnedVal.text(clean_name),
+            opt_text(domain),
+            bsqlite.OwnedVal.text(status),
+            bsqlite.OwnedVal.Int(now_s),
+            opt_text(last_err),
+            bsqlite.OwnedVal.Int(now_s),
+        ],
+    )?
+    db.last_insert_rowid()
+}
+
+priv fn upsert_sync_account(
+    mut db: bsqlite.Database,
+    inst_id: i64,
+    acct: SyncAccount,
+    now_s: i64,
+) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let clean_name = if acct.name.trim().is_empty() { "Account" } else { acct.name.trim() }
+    let clean_cur = if acct.currency.trim().is_empty() { "USD" } else { acct.currency.trim() }
+    let acct_id: i64 = 0
+
+    // 1. Exact match by (institution_id, external_id)
+    if !acct.external_id.trim().is_empty() {
+        let rows = db.query_params(
+            "SELECT id FROM accounts WHERE institution_id = ? AND external_id = ? LIMIT 1",
+            [bsqlite.OwnedVal.Int(inst_id), bsqlite.OwnedVal.text(acct.external_id.trim())],
+        )?
+        if !rows.is_empty() {
+            acct_id = cell_i64(rows, 0, 0)?
+        }
+    }
+
+    // 2. Seamless Monarch CSV takeover: match existing Monarch-imported account by name
+    if acct_id == 0 {
+        let adopt = db.query_params(
+            "SELECT id FROM accounts WHERE (external_id IS NULL OR external_id LIKE 'monarch:%') AND LOWER(name) = LOWER(?) LIMIT 1",
+            [bsqlite.OwnedVal.text(clean_name)],
+        )?
+        if !adopt.is_empty() {
+            acct_id = cell_i64(adopt, 0, 0)?
+            let _ = db.exec_params(
+                "UPDATE accounts SET institution_id = ?, external_id = COALESCE(?, external_id), currency = ? WHERE id = ?",
+                [
+                    bsqlite.OwnedVal.Int(inst_id),
+                    opt_text(acct.external_id),
+                    bsqlite.OwnedVal.text(clean_cur),
+                    bsqlite.OwnedVal.Int(acct_id),
+                ],
+            )?
+        }
+    }
+
+    // 3. Insert new account
+    if acct_id == 0 {
+        let bal = acct.balance_cents ?? 0
+        let _ = db.exec_params(
+            "INSERT INTO accounts (institution_id, external_id, name, display_name, type, currency, current_balance_cents, available_balance_cents, balance_updated_at, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.Int(inst_id),
+                opt_text(acct.external_id),
+                bsqlite.OwnedVal.text(clean_name),
+                bsqlite.OwnedVal.text(clean_name),
+                bsqlite.OwnedVal.text(acct.account_type),
+                bsqlite.OwnedVal.text(clean_cur),
+                bsqlite.OwnedVal.Int(bal),
+                opt_i64_val(acct.available_balance_cents),
+                if acct.balance_cents.is_some() { bsqlite.OwnedVal.Int(now_s) } else { bsqlite.OwnedVal.Null },
+                bsqlite.OwnedVal.Int(now_s),
+            ],
+        )?
+        acct_id = db.last_insert_rowid()
+    } else if acct.balance_cents is .Some(bal) {
+        let _ = db.exec_params(
+            "UPDATE accounts SET current_balance_cents = ?, available_balance_cents = COALESCE(?, available_balance_cents), balance_updated_at = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.Int(bal),
+                opt_i64_val(acct.available_balance_cents),
+                bsqlite.OwnedVal.Int(now_s),
+                bsqlite.OwnedVal.Int(acct_id),
+            ],
+        )?
+    }
+
+    // Upsert daily balance snapshot when balance is supplied
+    if acct.balance_cents is .Some(bal) {
+        let snap_date = if acct.balance_date.trim().is_empty() { unix_to_ymd(now_s) } else { acct.balance_date.trim() }
+        let _ = db.exec_params(
+            "INSERT INTO balance_snapshots (account_id, date, balance_cents, source) VALUES (?, ?, ?, 'sync') ON CONFLICT(account_id, date) DO UPDATE SET balance_cents = excluded.balance_cents, source = 'sync'",
+            [
+                bsqlite.OwnedVal.Int(acct_id),
+                bsqlite.OwnedVal.text(snap_date),
+                bsqlite.OwnedVal.Int(bal),
+            ],
+        )?
+    }
+
+    acct_id
+}
+
+/// Finds the closest open pending transaction in the same account within +/-5 days
+/// and +/-20% of the pending amount (same sign) for fuzzy pending-to-posted matching.
+priv fn find_pending_match(
+    mut db: bsqlite.Database,
+    account_id: i64,
+    posted_date: str,
+    posted_amount: i64,
+) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let .Some(posted_days) = ymd_to_days(posted_date) else { return .None }
+    let rows = db.query_params(
+        "SELECT id, date, amount_cents FROM transactions WHERE account_id = ? AND is_pending = 1 ORDER BY date DESC, id DESC",
+        [bsqlite.OwnedVal.Int(account_id)],
+    )?
+    let best_id: i64 = 0
+    let best_amt_diff: i64 = 9223372036854775807
+    let best_day_diff: i64 = 999999
+    for r in 0..rows.len() {
+        let cand_id = cell_i64(rows, r, 0)?
+        let cand_date = cell_str(rows, r, 1)?
+        let cand_amt = cell_i64(rows, r, 2)?
+        if (posted_amount < 0 && cand_amt >= 0) || (posted_amount > 0 && cand_amt <= 0) {
+            continue
+        }
+        let .Some(cand_days) = ymd_to_days(cand_date) else { continue }
+        let day_diff = abs_i64(posted_days - cand_days)
+        if day_diff > 5 { continue }
+        let amt_diff = abs_i64(posted_amount - cand_amt)
+        let cand_mag = abs_i64(cand_amt)
+        // Within +/-20% of pending amount (exact integer math: amt_diff * 5 <= cand_mag)
+        if cand_mag == 0 || amt_diff * 5 > cand_mag { continue }
+        if amt_diff < best_amt_diff || (amt_diff == best_amt_diff && day_diff < best_day_diff) {
+            best_id = cand_id
+            best_amt_diff = amt_diff
+            best_day_diff = day_diff
+        }
+    }
+    if best_id > 0 { .Some(best_id) } else { .None }
+}
+
+priv fn ensure_transfer_category(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id FROM categories WHERE kind = 'transfer' ORDER BY id ASC LIMIT 1")?
+    if !rows.is_empty() { return cell_i64(rows, 0, 0)? }
+    let _ = db.exec(
+        "INSERT INTO categories (group_name, name, kind, sort_order) VALUES ('Transfers', 'Transfer', 'transfer', 0)",
+    )?
+    db.last_insert_rowid()
+}
+
+@derive(Copy)
+priv struct TransferCand {
+    id: i64,
+    account_id: i64,
+    days: i64,
+    amount_cents: i64,
+    category_id: i64,
+    category_locked: bool,
+}
+
+/// Symmetrically links opposite-sign transactions of identical magnitude across
+/// two different tracked accounts within 3 calendar days.
+pub fn pair_internal_transfers(mut db: bsqlite.Database, now_s: i64) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let rows = db.query(
+        r#"
+        SELECT id, account_id, date, amount_cents, COALESCE(category_id, 0), category_locked
+        FROM transactions
+        WHERE transfer_pair_id IS NULL AND is_hidden = 0 AND amount_cents != 0
+        ORDER BY date DESC, id DESC
+        LIMIT 400
+        "#,
+    )?
+    let cands: Vec<TransferCand> = []
+    for r in 0..rows.len() {
+        let d_str = cell_str(rows, r, 2)?
+        let .Some(days) = ymd_to_days(d_str) else { continue }
+        cands.push(TransferCand {
+            id: cell_i64(rows, r, 0)?,
+            account_id: cell_i64(rows, r, 1)?,
+            days,
+            amount_cents: cell_i64(rows, r, 3)?,
+            category_id: cell_i64(rows, r, 4)?,
+            category_locked: cell_i64(rows, r, 5)? != 0,
+        })
+    }
+    let used = Set.new<i64>()
+    let paired: i64 = 0
+    let transfer_cat_id: i64 = 0
+
+    for i in 0..cands.len() {
+        let a = cands[i]
+        if used.contains(a.id) { continue }
+        let best_j: Option<u64> = .None
+        let best_diff: i64 = 99
+        for j in (i + 1)..cands.len() {
+            let b = cands[j]
+            if used.contains(b.id) { continue }
+            if a.account_id == b.account_id { continue }
+            if a.amount_cents != -b.amount_cents { continue }
+            let diff = abs_i64(a.days - b.days)
+            if diff <= 3 && diff < best_diff {
+                best_diff = diff
+                best_j = .Some(j)
+            }
+        }
+        if best_j is .Some(j) {
+            let b = cands[j]
+            used.insert(a.id)
+            used.insert(b.id)
+            let _ = db.exec_params(
+                "UPDATE transactions SET transfer_pair_id = ?, updated_at = ? WHERE id = ?",
+                [bsqlite.OwnedVal.Int(b.id), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(a.id)],
+            )?
+            let _ = db.exec_params(
+                "UPDATE transactions SET transfer_pair_id = ?, updated_at = ? WHERE id = ?",
+                [bsqlite.OwnedVal.Int(a.id), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(b.id)],
+            )?
+            if (!a.category_locked && a.category_id == 0) || (!b.category_locked && b.category_id == 0) {
+                if transfer_cat_id == 0 {
+                    transfer_cat_id = ensure_transfer_category(mut db)?
+                }
+                if !a.category_locked && a.category_id == 0 {
+                    let _ = db.exec_params(
+                        "UPDATE transactions SET category_id = ? WHERE id = ?",
+                        [bsqlite.OwnedVal.Int(transfer_cat_id), bsqlite.OwnedVal.Int(a.id)],
+                    )?
+                }
+                if !b.category_locked && b.category_id == 0 {
+                    let _ = db.exec_params(
+                        "UPDATE transactions SET category_id = ? WHERE id = ?",
+                        [bsqlite.OwnedVal.Int(transfer_cat_id), bsqlite.OwnedVal.Int(b.id)],
+                    )?
+                }
+            }
+            paired = paired + 1
+        }
+    }
+    paired
+}
+
+priv struct EvalRule {
+    match_merchant_contains: str,
+    match_account_id: Option<i64>,
+    match_min_cents: Option<i64>,
+    match_max_cents: Option<i64>,
+    set_merchant_name: str,
+    set_category_id: Option<i64>,
+    set_hidden: Option<i64>,
+    add_tag_id: Option<i64>,
+    stop_on_match: bool,
+}
+
+/// Runs all enabled rules in priority order on transactions where category_locked = 0.
+pub fn apply_rules(mut db: bsqlite.Database, now_s: i64) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let r_rows = db.query(
+        r#"
+        SELECT
+            COALESCE(match_merchant_contains, ''),
+            match_account_id,
+            match_min_cents,
+            match_max_cents,
+            COALESCE(set_merchant_name, ''),
+            set_category_id,
+            set_hidden,
+            add_tag_id,
+            stop_on_match
+        FROM rules
+        WHERE enabled = 1
+        ORDER BY priority ASC, id ASC
+        "#,
+    )?
+    if r_rows.is_empty() { return 0 }
+    let rules: Vec<EvalRule> = []
+    for i in 0..r_rows.len() {
+        rules.push(EvalRule {
+            match_merchant_contains: std.text.ascii_lower_str(cell_str(r_rows, i, 0)?.trim()),
+            match_account_id: cell_opt_i64(r_rows, i, 1)?,
+            match_min_cents: cell_opt_i64(r_rows, i, 2)?,
+            match_max_cents: cell_opt_i64(r_rows, i, 3)?,
+            set_merchant_name: cell_str(r_rows, i, 4)?.trim(),
+            set_category_id: cell_opt_i64(r_rows, i, 5)?,
+            set_hidden: cell_opt_i64(r_rows, i, 6)?,
+            add_tag_id: cell_opt_i64(r_rows, i, 7)?,
+            stop_on_match: cell_i64(r_rows, i, 8)? != 0,
+        })
+    }
+
+    let t_rows = db.query(
+        r#"
+        SELECT id, account_id, amount_cents, merchant_name, raw_description, COALESCE(category_id, 0), is_hidden
+        FROM transactions
+        WHERE category_locked = 0
+        "#,
+    )?
+    let updated_count: i64 = 0
+
+    for i in 0..t_rows.len() {
+        let tx_id = cell_i64(t_rows, i, 0)?
+        let acct_id = cell_i64(t_rows, i, 1)?
+        let amt = cell_i64(t_rows, i, 2)?
+        let merch = cell_str(t_rows, i, 3)?
+        let raw_desc = cell_str(t_rows, i, 4)?
+        let cur_cat = cell_i64(t_rows, i, 5)?
+        let cur_hidden = cell_i64(t_rows, i, 6)?
+
+        let next_merch = merch.clone()
+        let next_cat = cur_cat
+        let next_hidden = cur_hidden
+        let changed = false
+
+        for rule in rules {
+            if !rule.match_merchant_contains.is_empty() {
+                let lm = std.text.ascii_lower_str(next_merch)
+                let lr = std.text.ascii_lower_str(raw_desc)
+                if !lm.contains(rule.match_merchant_contains) && !lr.contains(rule.match_merchant_contains) {
+                    continue
+                }
+            }
+            if rule.match_account_id is .Some(req_acct) && acct_id != req_acct { continue }
+            if rule.match_min_cents is .Some(lo) && amt < lo { continue }
+            if rule.match_max_cents is .Some(hi) && amt > hi { continue }
+
+            if !rule.set_merchant_name.is_empty() && next_merch != rule.set_merchant_name {
+                next_merch = rule.set_merchant_name.clone()
+                changed = true
+            }
+            if rule.set_category_id is .Some(cid) && next_cat != cid {
+                next_cat = cid
+                changed = true
+            }
+            if rule.set_hidden is .Some(h) && next_hidden != h {
+                next_hidden = h
+                changed = true
+            }
+            if rule.add_tag_id is .Some(tid) {
+                let _ = db.exec_params(
+                    "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?, ?)",
+                    [bsqlite.OwnedVal.Int(tx_id), bsqlite.OwnedVal.Int(tid)],
+                )?
+                changed = true
+            }
+            if rule.stop_on_match { break }
+        }
+
+        if changed {
+            let cat_val = if next_cat > 0 { bsqlite.OwnedVal.Int(next_cat) } else { bsqlite.OwnedVal.Null }
+            let _ = db.exec_params(
+                "UPDATE transactions SET merchant_name = ?, category_id = ?, is_hidden = ?, updated_at = ? WHERE id = ?",
+                [
+                    bsqlite.OwnedVal.text(next_merch),
+                    cat_val,
+                    bsqlite.OwnedVal.Int(next_hidden),
+                    bsqlite.OwnedVal.Int(now_s),
+                    bsqlite.OwnedVal.Int(tx_id),
+                ],
+            )?
+            updated_count = updated_count + 1
+        }
+    }
+    updated_count
+}
+
+/// Applies one normalized SyncBatch inside a single SQLite write transaction:
+/// upserts institutions/accounts/snapshots, reconciles exact + fuzzy pending-to-posted
+/// transactions, pairs internal transfers, executes enabled rules, and logs a sync_runs row.
+pub fn reconcile_batch(mut db: bsqlite.Database, batch: SyncBatch, now_s: i64) -> SyncReport
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let report = SyncReport { errors: batch.errors.clone() }
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+
+    for acct in batch.accounts {
+        let inst_id = upsert_sync_institution(
+            mut db,
+            batch.provider,
+            acct,
+            batch.errors,
+            now_s,
+        )?
+        let acct_id = upsert_sync_account(mut db, inst_id, acct, now_s)?
+        report.accounts_seen = report.accounts_seen + 1
+
+        for tx in acct.transactions {
+            let tx_date = if tx.date.trim().is_empty() { unix_to_ymd(now_s) } else { tx.date.trim() }
+            let merch = if tx.merchant_name.trim().is_empty() { tx.raw_description.trim() } else { tx.merchant_name.trim() }
+            let clean_merch = if merch.is_empty() { "Unknown Merchant" } else { merch }
+            let raw_desc = if tx.raw_description.trim().is_empty() { clean_merch.clone() } else { tx.raw_description.trim() }
+            let pend_i: i64 = if tx.is_pending { 1 } else { 0 }
+
+            // Step 1: Exact (account_id, external_id) match
+            let matched_id: i64 = 0
+            let matched_locked = false
+            if !tx.external_id.trim().is_empty() {
+                let exact = db.query_params(
+                    "SELECT id, category_locked FROM transactions WHERE account_id = ? AND external_id = ? LIMIT 1",
+                    [bsqlite.OwnedVal.Int(acct_id), bsqlite.OwnedVal.text(tx.external_id.trim())],
+                )?
+                if !exact.is_empty() {
+                    matched_id = cell_i64(exact, 0, 0)?
+                    matched_locked = cell_i64(exact, 0, 1)? != 0
+                }
+            }
+
+            if matched_id > 0 {
+                if matched_locked {
+                    let _ = db.exec_params(
+                        "UPDATE transactions SET date = ?, posted_date = COALESCE(?, posted_date), authorized_date = COALESCE(?, authorized_date), amount_cents = ?, raw_description = ?, is_pending = ?, updated_at = ? WHERE id = ?",
+                        [
+                            bsqlite.OwnedVal.text(tx_date),
+                            opt_text(tx.posted_date),
+                            opt_text(tx.authorized_date),
+                            bsqlite.OwnedVal.Int(tx.amount_cents),
+                            bsqlite.OwnedVal.text(raw_desc),
+                            bsqlite.OwnedVal.Int(pend_i),
+                            bsqlite.OwnedVal.Int(now_s),
+                            bsqlite.OwnedVal.Int(matched_id),
+                        ],
+                    )?
+                } else {
+                    let _ = db.exec_params(
+                        "UPDATE transactions SET date = ?, posted_date = COALESCE(?, posted_date), authorized_date = COALESCE(?, authorized_date), amount_cents = ?, merchant_name = ?, raw_description = ?, is_pending = ?, updated_at = ? WHERE id = ?",
+                        [
+                            bsqlite.OwnedVal.text(tx_date),
+                            opt_text(tx.posted_date),
+                            opt_text(tx.authorized_date),
+                            bsqlite.OwnedVal.Int(tx.amount_cents),
+                            bsqlite.OwnedVal.text(clean_merch),
+                            bsqlite.OwnedVal.text(raw_desc),
+                            bsqlite.OwnedVal.Int(pend_i),
+                            bsqlite.OwnedVal.Int(now_s),
+                            bsqlite.OwnedVal.Int(matched_id),
+                        ],
+                    )?
+                }
+                report.tx_updated = report.tx_updated + 1
+                continue
+            }
+
+            // Step 2: Fuzzy pending-to-posted match on open pending rows
+            if !tx.is_pending {
+                if find_pending_match(mut db, acct_id, tx_date, tx.amount_cents)? is .Some(pend_id) {
+                    let _ = db.exec_params(
+                        "UPDATE transactions SET external_id = COALESCE(?, external_id), date = ?, posted_date = COALESCE(?, posted_date), amount_cents = ?, raw_description = ?, is_pending = 0, updated_at = ? WHERE id = ?",
+                        [
+                            opt_text(tx.external_id),
+                            bsqlite.OwnedVal.text(tx_date),
+                            opt_text(tx.posted_date),
+                            bsqlite.OwnedVal.Int(tx.amount_cents),
+                            bsqlite.OwnedVal.text(raw_desc),
+                            bsqlite.OwnedVal.Int(now_s),
+                            bsqlite.OwnedVal.Int(pend_id),
+                        ],
+                    )?
+                    report.tx_updated = report.tx_updated + 1
+                    report.pending_matched = report.pending_matched + 1
+                    continue
+                }
+
+                // Step 3: Adopt overlapping Monarch CSV row (same account, date, exact cents, no external_id)
+                if !tx.external_id.trim().is_empty() {
+                    let overlap = db.query_params(
+                        "SELECT id FROM transactions WHERE account_id = ? AND external_id IS NULL AND import_source = 'monarch_csv' AND date = ? AND amount_cents = ? LIMIT 1",
+                        [
+                            bsqlite.OwnedVal.Int(acct_id),
+                            bsqlite.OwnedVal.text(tx_date),
+                            bsqlite.OwnedVal.Int(tx.amount_cents),
+                        ],
+                    )?
+                    if !overlap.is_empty() {
+                        let ov_id = cell_i64(overlap, 0, 0)?
+                        let _ = db.exec_params(
+                            "UPDATE transactions SET external_id = ?, posted_date = COALESCE(?, posted_date), updated_at = ? WHERE id = ?",
+                            [
+                                bsqlite.OwnedVal.text(tx.external_id.trim()),
+                                opt_text(tx.posted_date),
+                                bsqlite.OwnedVal.Int(now_s),
+                                bsqlite.OwnedVal.Int(ov_id),
+                            ],
+                        )?
+                        report.tx_updated = report.tx_updated + 1
+                        continue
+                    }
+                }
+            }
+
+            // Step 4: Insert new transaction
+            let _ = db.exec_params(
+                r#"
+                INSERT INTO transactions (
+                    account_id, external_id, date, posted_date, authorized_date,
+                    amount_cents, merchant_name, raw_description, notes,
+                    is_pending, needs_review, import_source, created_at, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)
+                "#,
+                [
+                    bsqlite.OwnedVal.Int(acct_id),
+                    opt_text(tx.external_id),
+                    bsqlite.OwnedVal.text(tx_date),
+                    opt_text(tx.posted_date),
+                    opt_text(tx.authorized_date),
+                    bsqlite.OwnedVal.Int(tx.amount_cents),
+                    bsqlite.OwnedVal.text(clean_merch),
+                    bsqlite.OwnedVal.text(raw_desc),
+                    bsqlite.OwnedVal.text(tx.notes.trim()),
+                    bsqlite.OwnedVal.Int(pend_i),
+                    bsqlite.OwnedVal.text(tx.import_source),
+                    bsqlite.OwnedVal.Int(now_s),
+                    bsqlite.OwnedVal.Int(now_s),
+                ],
+            )?
+            report.tx_added = report.tx_added + 1
+        }
+    }
+
+    report.transfers_paired = pair_internal_transfers(mut db, now_s)?
+    report.rules_applied = apply_rules(mut db, now_s)?
+
+    report.status = if report.errors.is_empty() {
+        "ok"
+    } else if report.accounts_seen > 0 {
+        "partial"
+    } else {
+        "error"
+    }
+
+    let joined_err = ""
+    for i in 0..report.errors.len() {
+        if i > 0 { joined_err.push("; ") }
+        joined_err.push(report.errors[i])
+    }
+    let _ = db.exec_params(
+        "INSERT INTO sync_runs (provider, started_at, finished_at, status, accounts_seen, tx_added, tx_updated, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(batch.provider),
+            bsqlite.OwnedVal.Int(now_s),
+            bsqlite.OwnedVal.Int(now_s),
+            bsqlite.OwnedVal.text(report.status),
+            bsqlite.OwnedVal.Int(report.accounts_seen),
+            bsqlite.OwnedVal.Int(report.tx_added),
+            bsqlite.OwnedVal.Int(report.tx_updated),
+            opt_text(joined_err),
+        ],
+    )?
+
+    let _ = db.exec("COMMIT")?
+    move report
+}
+
+pub fn record_sync_failure(mut db: bsqlite.Database, provider: str, message: str, now_s: i64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO sync_runs (provider, started_at, finished_at, status, accounts_seen, tx_added, tx_updated, error_message) VALUES (?, ?, ?, 'error', 0, 0, 0, ?)",
+        [
+            bsqlite.OwnedVal.text(provider),
+            bsqlite.OwnedVal.Int(now_s),
+            bsqlite.OwnedVal.Int(now_s),
+            bsqlite.OwnedVal.text(message),
+        ],
+    )?
+}
+
+pub fn list_rules(mut db: bsqlite.Database) -> RulesResponse
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let rows = db.query(
+        r#"
+        SELECT
+            r.id,
+            r.priority,
+            r.enabled,
+            COALESCE(r.match_merchant_contains, ''),
+            COALESCE(r.match_account_id, 0),
+            COALESCE(a.display_name, a.name, ''),
+            r.match_min_cents,
+            r.match_max_cents,
+            COALESCE(r.set_merchant_name, ''),
+            COALESCE(r.set_category_id, 0),
+            COALESCE(c.name, ''),
+            r.set_hidden,
+            r.stop_on_match
+        FROM rules r
+        LEFT JOIN accounts a ON a.id = r.match_account_id
+        LEFT JOIN categories c ON c.id = r.set_category_id
+        ORDER BY r.priority ASC, r.id ASC
+        "#,
+    )?
+    let out: Vec<RuleSummary> = []
+    for i in 0..rows.len() {
+        let hid_opt: Option<bool> = match cell_opt_i64(rows, i, 11)? {
+            .Some(n) => .Some(n != 0)
+            .None => .None
+        }
+        out.push(RuleSummary {
+            id: cell_i64(rows, i, 0)?,
+            priority: cell_i64(rows, i, 1)?,
+            enabled: cell_i64(rows, i, 2)? != 0,
+            match_merchant_contains: cell_str(rows, i, 3)?,
+            match_account_id: cell_i64(rows, i, 4)?,
+            match_account_name: cell_str(rows, i, 5)?,
+            match_min_cents: cell_opt_i64(rows, i, 6)?,
+            match_max_cents: cell_opt_i64(rows, i, 7)?,
+            set_merchant_name: cell_str(rows, i, 8)?,
+            set_category_id: cell_i64(rows, i, 9)?,
+            set_category_name: cell_str(rows, i, 10)?,
+            set_hidden: hid_opt,
+            stop_on_match: cell_i64(rows, i, 12)? != 0,
+        })
+    }
+    RulesResponse { rules: move out }
+}
+
+pub fn create_rule(mut db: bsqlite.Database, input: RuleCreate) -> RuleSummary
+    needs { std.sys.Fs } fails { StoreWriteError } {
+    let has_match = !input.match_merchant_contains.trim().is_empty()
+        || input.match_account_id.is_some()
+        || input.match_min_cents.is_some()
+        || input.match_max_cents.is_some()
+    if !has_match {
+        fail StoreWriteError.Invalid("rule needs at least one match condition")
+    }
+    let has_action = !input.set_merchant_name.trim().is_empty()
+        || input.set_category_id.is_some()
+        || input.set_hidden.is_some()
+    if !has_action {
+        fail StoreWriteError.Invalid("rule needs at least one action")
+    }
+    let acct_val = match input.match_account_id {
+        .Some(id) => if id > 0 { bsqlite.OwnedVal.Int(id) } else { bsqlite.OwnedVal.Null }
+        .None => bsqlite.OwnedVal.Null
+    }
+    let cat_val = match input.set_category_id {
+        .Some(id) => if id > 0 { bsqlite.OwnedVal.Int(id) } else { bsqlite.OwnedVal.Null }
+        .None => bsqlite.OwnedVal.Null
+    }
+    let hid_val = match input.set_hidden {
+        .Some(b) => bsqlite.OwnedVal.Int(if b { 1 } else { 0 })
+        .None => bsqlite.OwnedVal.Null
+    }
+    let ins_res = try db.exec_params(
+        r#"
+        INSERT INTO rules (
+            priority, enabled, match_merchant_contains, match_account_id,
+            match_min_cents, match_max_cents, set_merchant_name,
+            set_category_id, set_hidden, stop_on_match
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        "#,
+        [
+            bsqlite.OwnedVal.Int(input.priority),
+            bsqlite.OwnedVal.Int(if input.enabled { 1 } else { 0 }),
+            opt_text(input.match_merchant_contains),
+            acct_val,
+            opt_i64_val(input.match_min_cents),
+            opt_i64_val(input.match_max_cents),
+            opt_text(input.set_merchant_name),
+            cat_val,
+            hid_val,
+            bsqlite.OwnedVal.Int(if input.stop_on_match { 1 } else { 0 }),
+        ],
+    )
+    if ins_res.is_err() { fail StoreWriteError.Db }
+    let new_id = db.last_insert_rowid()
+    let all: Option<RulesResponse> = try list_rules(mut db)
+    let .Some(resp) = move all else { fail StoreWriteError.Db }
+    for r in resp.rules {
+        if r.id == new_id { return r.clone() }
+    }
+    fail StoreWriteError.Db
+}
+
+pub fn delete_rule(mut db: bsqlite.Database, rule_id: i64) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let n = db.exec_params("DELETE FROM rules WHERE id = ?", [bsqlite.OwnedVal.Int(rule_id)])?
+    n > 0
+}
+
+pub fn get_sync_status(mut db: bsqlite.Database, simplefin_configured: bool) -> SyncStatusResponse
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let i_rows = db.query(
+        r#"
+        SELECT
+            i.id,
+            i.provider,
+            i.name,
+            COALESCE(i.domain, ''),
+            i.status,
+            COALESCE(i.last_synced_at, 0),
+            COALESCE(i.last_error, ''),
+            (SELECT COUNT(*) FROM accounts a WHERE a.institution_id = i.id)
+        FROM institutions i
+        ORDER BY i.provider ASC, i.name ASC
+        "#,
+    )?
+    let institutions: Vec<InstitutionStatus> = []
+    for r in 0..i_rows.len() {
+        institutions.push(InstitutionStatus {
+            id: cell_i64(i_rows, r, 0)?,
+            provider: cell_str(i_rows, r, 1)?,
+            name: cell_str(i_rows, r, 2)?,
+            domain: cell_str(i_rows, r, 3)?,
+            status: cell_str(i_rows, r, 4)?,
+            last_synced_at: cell_i64(i_rows, r, 5)?,
+            last_error: cell_str(i_rows, r, 6)?,
+            account_count: cell_i64(i_rows, r, 7)?,
+        })
+    }
+
+    let r_rows = db.query(
+        r#"
+        SELECT
+            id, provider, started_at, COALESCE(finished_at, started_at),
+            status, accounts_seen, tx_added, tx_updated, COALESCE(error_message, '')
+        FROM sync_runs
+        ORDER BY id DESC
+        LIMIT 15
+        "#,
+    )?
+    let recent_runs: Vec<SyncRunSummary> = []
+    for r in 0..r_rows.len() {
+        recent_runs.push(SyncRunSummary {
+            id: cell_i64(r_rows, r, 0)?,
+            provider: cell_str(r_rows, r, 1)?,
+            started_at: cell_i64(r_rows, r, 2)?,
+            finished_at: cell_i64(r_rows, r, 3)?,
+            status: cell_str(r_rows, r, 4)?,
+            accounts_seen: cell_i64(r_rows, r, 5)?,
+            tx_added: cell_i64(r_rows, r, 6)?,
+            tx_updated: cell_i64(r_rows, r, 7)?,
+            error_message: cell_str(r_rows, r, 8)?,
+        })
+    }
+
+    SyncStatusResponse {
+        simplefin_configured,
+        institutions: move institutions,
+        recent_runs: move recent_runs,
+    }
+}

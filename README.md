@@ -1,10 +1,10 @@
-# Obol
+# obol
 
-Self-hosted personal finance app written in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`).
+Self-hosted personal finance app written in [Blood](https://github.com/anomalyco/blood) (`v0.0.28`), with a native SQLite + OpenSSL 3 daemon and a standalone Blood-to-Wasm dashboard.
 
 ## Build and test
 
-Requires Blood `0.0.28`, `clang`, and `lld` (including `wasm-ld`; run `.agents/setup` on Debian/Ubuntu x86-64).
+Requires Blood `0.0.28`, `clang`, `lld` (including `wasm-ld`), and `libssl-dev` (run `.agents/setup` on Debian/Ubuntu x86-64).
 
 ```sh
 blood pkg fetch
@@ -15,19 +15,29 @@ blood build obol.main --release -o obol
 ./wasm/build.sh
 ```
 
-## Quick start (Monarch CSV import + Web UI)
+## Quick start (Monarch CSV + SimpleFIN Bridge + PayPal CSV)
 
 ```sh
 ./obol init ./obol.db
 ./obol import-monarch-tx ./obol.db transactions.csv
 ./obol import-monarch-balances ./obol.db balances.csv
+./obol import-paypal ./obol.db paypal-activity.csv
 ./obol summary ./obol.db
-./obol serve ./obol.db --host 127.0.0.1 --port 8080 --static-dir ./wasm/dist
+
+# Claim a one-time SimpleFIN Bridge setup token (writes 0600 secret file)
+./obol simplefin-claim ./simplefin.url "$SIMPLEFIN_SETUP_TOKEN"
+./obol sync ./obol.db --access-url-file ./simplefin.url --days 30
+
+# Start web UI + API (optional automatic 12h SimpleFIN sync loop)
+./obol serve ./obol.db --host 127.0.0.1 --port 8080 \
+  --static-dir ./wasm/dist \
+  --simplefin-url-file ./simplefin.url \
+  --sync-interval-hours 12
 ```
 
-Open `http://127.0.0.1:8080/` for the Blood-to-Wasm dashboard (Overview, Accounts, Transactions, inline category editing, splits, and review queue).
+Open `http://127.0.0.1:8080/` for the Blood-to-Wasm ledger (Ledger, Accounts, Transactions, Sync & rules, and 6 Mintmarks palettes).
 
-For per-account balance exports where credit card or loan debt is listed as a positive number:
+For per-account Monarch balance exports where credit card or loan debt is listed as a positive number:
 
 ```sh
 ./obol import-monarch-balances ./obol.db card.csv --account "Chase Sapphire Reserve" --negate
@@ -35,7 +45,7 @@ For per-account balance exports where credit card or loan debt is listed as a po
 
 ## HTTP API
 
-- `GET /`, `/accounts`, `/transactions`, `/assets/*` (Blood Wasm dashboard)
+- `GET /`, `/accounts`, `/transactions`, `/sync`, `/assets/*` (Blood Wasm dashboard)
 - `GET /healthz`
 - `GET /api/v1/accounts`
 - `GET /api/v1/categories`
@@ -44,3 +54,7 @@ For per-account balance exports where credit card or loan debt is listed as a po
 - `PUT /api/v1/transactions/{id}/splits` (`splits: [{ category_id, amount_cents, notes }]`, sum validated against parent; requires `X-Obol-Client: web`)
 - `GET /api/v1/net-worth` (`from`, `to`, forward-filled per account)
 - `GET /api/v1/cashflow` (`from`, `to`, excluding hidden rows and transfer categories)
+- `GET /api/v1/sync/status` (institution health, `needs_reauth` alerts, recent sync runs)
+- `POST /api/v1/sync/run` (`{ "days": 30 }`; requires `X-Obol-Client: web`)
+- `POST /api/v1/imports/paypal` (`{ "csv": "...", "account_name": "PayPal" }`; requires `X-Obol-Client: web`)
+- `GET /api/v1/rules`, `POST /api/v1/rules`, `DELETE /api/v1/rules/{id}`, `POST /api/v1/rules/apply` (mutations require `X-Obol-Client: web`)

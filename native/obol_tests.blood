@@ -213,7 +213,8 @@ test "http api serves json endpoints and enforces origin and method guards" {
             let _ = import_monarch_balances(mut db, bal_csv.view_of(), "", false, 1700000000)?
         }
 
-        provide { ObolApp(db_path, "http://127.0.0.1:8080", "") } {
+        provide { OpenSSL } {
+        provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: "" }) } {
             let health = http.call(.Get, "/healthz")
             assert health.status == 200
             let h_val = std.json.decode<HealthResponse>(std.text.from_utf8_slice(health.body.as_bytes())?)?
@@ -301,6 +302,274 @@ test "http api serves json endpoints and enforces origin and method guards" {
             assert cleared.status == 200
             let c_tx = std.json.decode<TransactionView>(std.text.from_utf8_slice(cleared.body.as_bytes())?)?
             assert c_tx.splits.is_empty()
+
+            // Slice 3 endpoints: sync status, rules CRUD + apply, PayPal CSV upload
+            let sync_st = http.call(.Get, "/api/v1/sync/status")
+            assert sync_st.status == 200
+            let st_val = std.json.decode<SyncStatusResponse>(std.text.from_utf8_slice(sync_st.body.as_bytes())?)?
+            assert !st_val.simplefin_configured
+
+            let no_cfg = http.call(.Post, "/api/v1/sync/run", "X-Obol-Client: web\r\n", "{}")
+            assert no_cfg.status == 400
+
+            let mk_rule = http.call(
+                .Post,
+                "/api/v1/rules",
+                "X-Obol-Client: web\r\nContent-Type: application/json\r\n",
+                "{\"priority\":10,\"match_merchant_contains\":\"paypal\",\"set_merchant_name\":\"PayPal Purchase\",\"set_category_id\":1}",
+            )
+            assert mk_rule.status == 201
+            let created_rule = std.json.decode<RuleSummary>(std.text.from_utf8_slice(mk_rule.body.as_bytes())?)?
+            assert created_rule.priority == 10
+
+            let rules_get = http.call(.Get, "/api/v1/rules")
+            assert rules_get.status == 200
+            let rules_list = std.json.decode<RulesResponse>(std.text.from_utf8_slice(rules_get.body.as_bytes())?)?
+            assert rules_list.rules.len() == 1
+
+            let pp_resp = http.call(
+                .Post,
+                "/api/v1/imports/paypal",
+                "X-Obol-Client: web\r\nContent-Type: application/json\r\n",
+                "{\"account_name\":\"PayPal\",\"csv\":\"Date,Name,Type,Status,Currency,Gross,Net,Transaction ID,Item Title,Note,Balance\\n12/15/2026,Spotify,PreApproved Payment,Completed,USD,-11.99,-11.99,PP-001,Monthly Plan,,250.00\\n\"}",
+            )
+            assert pp_resp.status == 200
+            let pp_rep = std.json.decode<ImportReport>(std.text.from_utf8_slice(pp_resp.body.as_bytes())?)?
+            assert pp_rep.rows_added == 1
+
+            let del_rule = http.call(.Delete, "/api/v1/rules/${created_rule.id}", "X-Obol-Client: web\r\n")
+            assert del_rule.status == 200
         }
+        }
+    }
+}
+
+test "unix_to_ymd ymd_to_days base64 and simplefin token helpers handle boundaries" {
+    assert unix_to_ymd(0) == "1970-01-01"
+    assert unix_to_ymd(1709164800) == "2024-02-29"
+    assert unix_to_ymd(1798502400) == "2026-12-29"
+    assert ymd_to_days("1970-01-01") is .Some(0)
+    assert ymd_to_days("2024-03-01") is .Some(d1) && ymd_to_days("2024-02-28") is .Some(d0) && d1 - d0 == 2
+
+    // SimpleFIN setup token decoding + validation
+    let good_tok = "aHR0cHM6Ly9iZXRhLWJyaWRnZS5zaW1wbGVmaW4ub3JnL3NpbXBsZWZpbi9jbGFpbS9kZW1v"
+    assert decode_setup_token(good_tok) is .Ok(u) && u == "https://beta-bridge.simplefin.org/simplefin/claim/demo"
+    let http_tok = "aHR0cDovL2V2aWwuZXhhbXBsZS9jbGFpbQ=="
+    assert decode_setup_token(http_tok).is_err()
+
+    // SimpleFIN Access URL parsing strips creds from base_url and builds Basic auth
+    let parsed = parse_access_url("https://alice:s3cr3t@beta-bridge.simplefin.org/simplefin/")
+    assert parsed is .Ok(acc) && acc.base_url == "https://beta-bridge.simplefin.org/simplefin" && acc.basic_auth.starts_with("Basic ")
+    assert parse_access_url("http://alice:pass@example.com/simplefin").is_err()
+    assert parse_access_url("https://no-creds.example.com/simplefin").is_err()
+
+    // 90-day range splits into 3 slices each <= 44 days
+    let start_ts: i64 = 1790000000
+    let slices = plan_sync_slices(start_ts, start_ts + 90 * 86400)
+    assert slices.len() == 3
+    for (a, b) in slices {
+        assert b - a <= 44 * 86400
+    }
+
+    // SSRF guard blocks loopback, RFC1918, and cloud metadata IPs
+    provide { std.sys.Host, OpenSSL } {
+        let dl = std.sys.Clock.now() + 5000000000u64
+        assert resolve_approved_ips("127.0.0.1", dl, false).is_err()
+        assert resolve_approved_ips("10.0.0.5", dl, false).is_err()
+        assert resolve_approved_ips("169.254.169.254", dl, false).is_err()
+        assert resolve_approved_ips("127.0.0.1", dl, true).is_ok()
+    }
+}
+
+test "simplefin reconciliation matches pending to posted pairs transfers runs rules and flags reauth" {
+    provide { std.sys.Host } {
+    let now_s: i64 = 1798502400 // 2026-12-29
+    let db = open_memory_db(now_s)?
+    defer db.close()
+
+    // Seed category & rule: match "coffee" -> rename "Blue Bottle" and set category
+    let _ = db.exec("INSERT INTO categories (group_name, name, kind, sort_order) VALUES ('Food', 'Dining', 'expense', 1)")?
+    let dining_id = db.last_insert_rowid()
+    let _ = db.exec("INSERT INTO categories (group_name, name, kind, sort_order) VALUES ('Food', 'Coffee', 'expense', 2)")?
+    let coffee_id = db.last_insert_rowid()
+    let _ = create_rule(mut db, RuleCreate {
+        priority: 10,
+        match_merchant_contains: "grumpy",
+        set_merchant_name: "Café Grumpy",
+        set_category_id: .Some(coffee_id),
+    })?
+
+    // Batch 1: pending dinner hold (-$100.00) on Chase, plus partial error on Optum HSA
+    let sf_json_1 = r#"{
+      "errors": ["Connection to Optum Bank requires attention (reauthenticate)"],
+      "accounts": [
+        {
+          "org": { "domain": "chase.com", "name": "Chase" },
+          "id": "chase-csr-1",
+          "name": "Chase Sapphire Reserve",
+          "currency": "USD",
+          "balance": "-1295.00",
+          "balance-date": 1797292800,
+          "transactions": [
+            {
+              "id": "pend-dinner-1",
+              "posted": 0,
+              "transacted_at": 1797292800,
+              "amount": "-100.00",
+              "description": "BALTHAZAR NYC",
+              "pending": true
+            },
+            {
+              "id": "post-coffee-1",
+              "posted": 1797379200,
+              "amount": "-6.75",
+              "description": "CAFE GRUMPY #2",
+              "pending": false
+            }
+          ]
+        },
+        {
+          "org": { "domain": "optumbank.com", "name": "Optum Bank" },
+          "id": "optum-hsa-1",
+          "name": "Optum HSA",
+          "currency": "USD",
+          "balance": "5400.00",
+          "balance-date": 1797292800,
+          "transactions": []
+        }
+      ]
+    }"#
+    let .Ok(batch1) = parse_simplefin_json(std.bytes.of_str(sf_json_1), now_s) else { assert false }
+    let rep1 = reconcile_batch(mut db, batch1, now_s)?
+    assert rep1.status == "partial"
+    assert rep1.accounts_seen == 2
+    assert rep1.tx_added == 2
+    assert rep1.rules_applied == 1
+
+    // Verify Optum Bank marked needs_reauth while Chase stays healthy
+    let status = get_sync_status(mut db, true)?
+    let saw_optum_reauth = false
+    let saw_chase_healthy = false
+    for inst in status.institutions {
+        if inst.name == "Optum Bank" && inst.status == "needs_reauth" { saw_optum_reauth = true }
+        if inst.name == "Chase" && inst.status == "healthy" { saw_chase_healthy = true }
+    }
+    assert saw_optum_reauth && saw_chase_healthy
+
+    // Verify rule categorized Café Grumpy
+    let coffee_txs = list_transactions(mut db, TxFilter { search: "Grumpy", limit: 10 })?
+    assert coffee_txs.total == 1
+    assert coffee_txs.transactions[0].merchant_name == "Café Grumpy"
+    assert coffee_txs.transactions[0].category_id == coffee_id
+
+    // User manually categorizes and locks the pending dinner transaction
+    let dinner_txs = list_transactions(mut db, TxFilter { search: "BALTHAZAR", limit: 10 })?
+    assert dinner_txs.total == 1
+    let dinner_id = dinner_txs.transactions[0].id
+    assert dinner_txs.transactions[0].is_pending
+    let _ = patch_transaction(mut db, dinner_id, TransactionPatch {
+        category_id: .Some(dining_id),
+        notes: .Some("anniversary"),
+    }, now_s)?
+
+    // Batch 2: dinner posts 2 days later with tip (-$118.00, within 20%) under a NEW external_id,
+    // plus Ally Checking pays Chase Sapphire Reserve ($1,295.00 transfer across accounts)
+    let sf_json_2 = r#"{
+      "errors": [],
+      "accounts": [
+        {
+          "org": { "domain": "chase.com", "name": "Chase" },
+          "id": "chase-csr-1",
+          "name": "Chase Sapphire Reserve",
+          "currency": "USD",
+          "balance": "0.00",
+          "balance-date": 1797638400,
+          "transactions": [
+            {
+              "id": "posted-dinner-final",
+              "posted": 1797465600,
+              "amount": "-118.00",
+              "description": "BALTHAZAR RESTAURANT NYC",
+              "pending": false
+            },
+            {
+              "id": "chase-pay-1",
+              "posted": 1797638400,
+              "amount": "1295.00",
+              "description": "PAYMENT THANK YOU",
+              "pending": false
+            }
+          ]
+        },
+        {
+          "org": { "domain": "ally.com", "name": "Ally Bank" },
+          "id": "ally-chk-1",
+          "name": "Ally Checking",
+          "currency": "USD",
+          "balance": "13555.00",
+          "balance-date": 1797638400,
+          "transactions": [
+            {
+              "id": "ally-pay-1",
+              "posted": 1797552000,
+              "amount": "-1295.00",
+              "description": "CHASE CREDIT CRD EPAY",
+              "pending": false
+            }
+          ]
+        }
+      ]
+    }"#
+    let .Ok(batch2) = parse_simplefin_json(std.bytes.of_str(sf_json_2), now_s) else { assert false }
+    let rep2 = reconcile_batch(mut db, batch2, now_s)?
+    assert rep2.status == "ok"
+    assert rep2.pending_matched == 1
+    assert rep2.transfers_paired == 1
+
+    // Dinner updated in place: same row id, posted amount -$118.00, preserved user category & notes!
+    let updated_dinners = list_transactions(mut db, TxFilter { search: "BALTHAZAR", limit: 10 })?
+    assert updated_dinners.total == 1
+    let d = updated_dinners.transactions[0]
+    assert d.id == dinner_id
+        && !d.is_pending
+        && d.amount_cents == -11800
+        && d.category_id == dining_id
+        && d.notes == "anniversary"
+
+    // Transfer legs symmetrically paired and excluded from monthly cashflow
+    let paired_cnt = cell_i64(db.query("SELECT COUNT(*) FROM transactions WHERE transfer_pair_id IS NOT NULL")?, 0, 0)?
+    assert paired_cnt == 2
+    let cf = monthly_cashflow(mut db, "", "")?
+    assert cf.months.len() == 1
+    assert cf.months[0].income_cents == 0
+    assert cf.months[0].expense_cents == -12475 // -$118.00 dinner + -$6.75 coffee
+    }
+}
+
+test "paypal csv import is idempotent and skips pending or non-usd rows" {
+    provide { std.sys.Host } {
+    let now_s: i64 = 1798502400
+    let db = open_memory_db(now_s)?
+    defer db.close()
+
+    let pp_csv = r#"Date,Time,TimeZone,Name,Type,Status,Currency,Gross,Fee,Net,Transaction ID,Item Title,Note,Balance
+12/10/2026,10:00:00,EST,Bandcamp,Express Checkout Payment,Completed,USD,-15.00,0.00,-15.00,TXN-100,Album Download,,185.00
+12/11/2026,11:00:00,EST,Hold Merchant,Authorization,Pending,USD,-40.00,0.00,-40.00,TXN-101,Pending Hold,,185.00
+12/12/2026,12:00:00,EST,Berlin Shop,Express Checkout Payment,Completed,EUR,-20.00,0.00,-20.00,TXN-102,Euro Item,,185.00
+12/14/2026,14:00:00,EST,Friend Reimbursement,General Payment,Completed,USD,50.00,0.00,50.00,TXN-103,,Dinner split,235.00
+"#
+    let rep1 = import_paypal_csv(mut db, std.bytes.of_str(pp_csv), "PayPal", now_s)?
+    assert rep1.rows_read == 4
+    assert rep1.rows_added == 2
+    assert rep1.rows_skipped == 2
+    assert rep1.accounts_created == 1
+
+    // Re-importing the exact same PayPal CSV adds 0 duplicates
+    let rep2 = import_paypal_csv(mut db, std.bytes.of_str(pp_csv), "PayPal", now_s)?
+    assert rep2.rows_added == 0
+
+    let acc = list_accounts(mut db)?
+    assert acc.accounts.len() == 1
+    assert acc.accounts[0].current_balance_cents == 23500
     }
 }

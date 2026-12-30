@@ -2,6 +2,13 @@ Package {
     name: "obol"
     version: "0.1.0"
     entry: "obol.main"
+    ffi: .Some { value: Ffi {
+        symbols: ["obol_ssl_*", "obol_resolve", "obol_write_secret"]
+        linux: Link {
+            c_sources: ["openssl.c", "resolver.c"]
+            libs: ["ssl", "crypto"]
+        }
+    } }
     deps: [
         Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "csv", source: .Blood }

@@ -102,12 +102,20 @@ priv fn render_error_block(title: str, detail: str) -> str {
 
 priv fn render_nav(s: AppState) -> str {
     let rev_count = s.review_queue.transactions.len()
+    let reauth_count: u64 = 0
+    for inst in s.sync_status.institutions {
+        if inst.status == "needs_reauth" || inst.status == "error" {
+            reauth_count = reauth_count + 1
+        }
+    }
     let ov_cls = if s.route == "/" { "nav-btn active" } else { "nav-btn" }
     let ac_cls = if s.route == "/accounts" { "nav-btn active" } else { "nav-btn" }
     let tx_cls = if s.route == "/transactions" { "nav-btn active" } else { "nav-btn" }
+    let sy_cls = if s.route == "/sync" { "nav-btn active" } else { "nav-btn" }
     let ov_cur = if s.route == "/" { " aria-current=\"page\"" } else { "" }
     let ac_cur = if s.route == "/accounts" { " aria-current=\"page\"" } else { "" }
     let tx_cur = if s.route == "/transactions" { " aria-current=\"page\"" } else { "" }
+    let sy_cur = if s.route == "/sync" { " aria-current=\"page\"" } else { "" }
 
     let out = "<header class=\"topbar\"><div class=\"topbar-inner\"><div class=\"topbar-left\">"
     out.push("<a href=\"/\" class=\"brand\" data-nav=\"/\"><svg class=\"coin-mark\" viewBox=\"0 0 24 24\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9.5\" stroke=\"currentColor\" stroke-width=\"1.75\"/><circle cx=\"12\" cy=\"12\" r=\"5.5\" stroke=\"currentColor\" stroke-width=\"1.1\" stroke-dasharray=\"2 1.8\"/><path d=\"M12 8.2v7.6M9.5 12h5\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"/></svg><span>Obol</span></a>")
@@ -117,6 +125,11 @@ priv fn render_nav(s: AppState) -> str {
     out.push("<a href=\"/transactions\" class=\"$tx_cls\" data-nav=\"/transactions\"$tx_cur>Transactions")
     if rev_count > 0 {
         out.push(" <span class=\"nav-count num\" aria-label=\"$rev_count need review\">$rev_count</span>")
+    }
+    out.push("</a>")
+    out.push("<a href=\"/sync\" class=\"$sy_cls\" data-nav=\"/sync\"$sy_cur>Sync")
+    if reauth_count > 0 {
+        out.push(" <span class=\"nav-count num\" aria-label=\"$reauth_count connection alerts\">$reauth_count</span>")
     }
     out.push("</a></nav></div>")
     out.push("<div class=\"topbar-right\">")
@@ -130,8 +143,34 @@ priv fn render_nav(s: AppState) -> str {
     out
 }
 
+priv fn render_reauth_banner(s: AppState) -> str {
+    let alerts: Vec<InstitutionStatusView> = []
+    for inst in s.sync_status.institutions {
+        if inst.status == "needs_reauth" || inst.status == "error" {
+            alerts.push(inst.clone())
+        }
+    }
+    if alerts.is_empty() { return "" }
+    let first = alerts[0]
+    let title = if alerts.len() == 1 {
+        "${first.name} needs attention"
+    } else {
+        "${alerts.len()} bank connections need attention"
+    }
+    let detail = if !first.last_error.is_empty() {
+        first.last_error.clone()
+    } else {
+        "Reauthenticate in SimpleFIN Bridge to resume balance and transaction updates."
+    }
+    let out = "<div class=\"state-block state-warn\" role=\"alert\"><div>"
+    out.push("<div class=\"state-title\">${escape_html(title)}</div>")
+    out.push("<div class=\"state-msg\">${escape_html(detail)}</div>")
+    out.push("</div><a href=\"/sync\" class=\"btn-subtle\" data-nav=\"/sync\">View connections</a></div>")
+    out
+}
+
 priv fn render_overview(s: AppState) -> str {
-    let out = ""
+    let out = render_reauth_banner(s)
     if !s.accounts_error.is_empty() {
         out.push(render_error_block("Could not load account balances", s.accounts_error))
     } else {
@@ -450,6 +489,156 @@ priv fn render_transactions(s: AppState) -> str {
     out
 }
 
+priv fn format_provider_name(p: str) -> str {
+    if p == "simplefin" { return "SimpleFIN" }
+    if p == "snaptrade" { return "SnapTrade" }
+    if p == "plaid" { return "Plaid" }
+    "CSV / Manual"
+}
+
+priv fn format_inst_status(st: str) -> str {
+    if st == "needs_reauth" { return "Needs reauth" }
+    if st == "error" { return "Error" }
+    if st == "disabled" { return "Disabled" }
+    "Healthy"
+}
+
+priv fn render_sync_page(s: AppState) -> str {
+    let out = "<section class=\"ledger-section\">"
+    out.push("<div class=\"page-head\"><h1 class=\"page-title\">Sync and rules</h1><div class=\"field-actions\">")
+    if s.sync_status.simplefin_configured {
+        let dis = if s.syncing { " disabled" } else { "" }
+        let lbl = if s.syncing { "Syncing..." } else { "Sync now" }
+        out.push("<button type=\"button\" class=\"btn-primary\" data-action=\"trigger_sync\"$dis>$lbl</button>")
+    } else {
+        out.push("<span class=\"section-meta\">SimpleFIN secret file not configured</span>")
+    }
+    out.push("</div></div>")
+
+    // Institutions section
+    out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">Connected institutions</h2>")
+    if !s.sync_status.simplefin_configured {
+        out.push("<span class=\"section-meta\">Run <code>obol simplefin-claim</code> and pass <code>--simplefin-url-file</code> to enable automatic 12h sync.</span>")
+    }
+    out.push("</div>")
+    if !s.sync_error.is_empty() {
+        out.push(render_error_block("Could not load sync status", s.sync_error))
+    } else if s.sync_status.institutions.is_empty() {
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">No institutions connected yet.</div></div>")
+    } else {
+        out.push("<div class=\"acct-list\">")
+        for inst in s.sync_status.institutions {
+            let show_badge = inst.status != "healthy"
+            let st_cls = if inst.status == "needs_reauth" { "status-tag status-review" } else { "status-tag status-err" }
+            let st_lbl = format_inst_status(inst.status)
+            let prov_lbl = format_provider_name(inst.provider)
+            let aw = if inst.account_count == 1 { "account" } else { "accounts" }
+            out.push("<div class=\"inst-row\">")
+            out.push("<div><div class=\"acct-name\">${escape_html(inst.name)}")
+            if show_badge {
+                out.push("<span class=\"$st_cls\">$st_lbl</span>")
+            }
+            out.push("</div>")
+            if !inst.last_error.is_empty() {
+                out.push("<div class=\"inst-err\">${escape_html(inst.last_error)}</div>")
+            } else if !inst.domain.is_empty() {
+                out.push("<div class=\"acct-inst\">${escape_html(inst.domain)}</div>")
+            }
+            out.push("</div>")
+            out.push("<div class=\"acct-activity num\"><span>${escape_html(prov_lbl)}</span><span>${inst.account_count} $aw</span></div>")
+            out.push("</div>")
+        }
+        out.push("</div>")
+    }
+    out.push("</div>")
+
+    // PayPal CSV upload section
+    out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">PayPal CSV import</h2><span class=\"section-meta\">Idempotent by Transaction ID</span></div>")
+    out.push("<div class=\"upload-band\">")
+    out.push("<div class=\"state-msg\">Upload an Activity CSV export from PayPal to keep PayPal balances and purchases in sync alongside SimpleFIN.</div>")
+    out.push("<label class=\"btn-subtle upload-btn\"><span>Choose PayPal CSV</span><input type=\"file\" accept=\".csv,text/csv\" class=\"sr-only\" data-file=\"import_paypal_csv\"/></label>")
+    out.push("</div></div>")
+
+    // Auto-categorization rules section
+    out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">Auto-categorization rules</h2>")
+    out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"apply_rules\">Apply rules to ledger</button></div>")
+    if !s.rule_draft.error.is_empty() {
+        out.push("<div class=\"editor-err\" role=\"alert\">${escape_html(s.rule_draft.error)}</div>")
+    }
+    out.push("<div class=\"rule-form\">")
+    out.push("<label class=\"field\"><span>Priority</span><input type=\"text\" inputmode=\"numeric\" class=\"num\" data-input=\"rule_priority\" value=\"${escape_html(s.rule_draft.priority_text)}\" placeholder=\"50\"/></label>")
+    out.push("<label class=\"field\"><span>Merchant contains</span><input type=\"text\" data-input=\"rule_match_merchant\" value=\"${escape_html(s.rule_draft.match_merchant)}\" placeholder=\"e.g. TRADER JOES\"/></label>")
+    out.push("<label class=\"field\"><span>Account (optional)</span><select class=\"filter-select\" data-change=\"rule_match_account\"><option value=\"0\">Any account</option>")
+    for a in s.accounts.accounts {
+        let sel = if a.id == s.rule_draft.match_account_id { " selected" } else { "" }
+        out.push("<option value=\"${a.id}\"$sel>${escape_html(a.display_name)}</option>")
+    }
+    out.push("</select></label>")
+    out.push("<label class=\"field\"><span>Rename merchant</span><input type=\"text\" data-input=\"rule_set_merchant\" value=\"${escape_html(s.rule_draft.set_merchant)}\" placeholder=\"e.g. Trader Joe's\"/></label>")
+    out.push("<label class=\"field\"><span>Set category</span><select class=\"filter-select\" data-change=\"rule_set_category\">")
+    out.push(render_category_options(s.categories.categories, s.rule_draft.set_category_id, "Leave unchanged"))
+    out.push("</select></label>")
+    out.push("<div class=\"field-actions\"><button type=\"button\" class=\"btn-primary\" data-action=\"create_rule\">Add rule</button></div>")
+    out.push("</div>")
+
+    if !s.rules_error.is_empty() {
+        out.push(render_error_block("Could not load rules", s.rules_error))
+    } else if s.rules.rules.is_empty() {
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">No rules defined yet. Add a rule above to automatically rename and categorize incoming transactions.</div></div>")
+    } else {
+        out.push("<div class=\"table-wrap\"><table class=\"tx-table\"><thead><tr><th>Priority</th><th>Match</th><th>Action</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
+        for r in s.rules.rules {
+            let match_txt = ""
+            if !r.match_merchant_contains.is_empty() {
+                match_txt.push("Merchant contains \"${r.match_merchant_contains}\"")
+            }
+            if !r.match_account_name.is_empty() {
+                if !match_txt.is_empty() { match_txt.push(", ") }
+                match_txt.push("Account is ${r.match_account_name}")
+            }
+            let act_txt = ""
+            if !r.set_merchant_name.is_empty() {
+                act_txt.push("Rename to ${r.set_merchant_name}")
+            }
+            if !r.set_category_name.is_empty() {
+                if !act_txt.is_empty() { act_txt.push(", ") }
+                act_txt.push("Category ${r.set_category_name}")
+            }
+            out.push("<tr class=\"tx-row\" data-key=\"rule-${r.id}\">")
+            out.push("<td class=\"tx-date num\">${r.priority}</td>")
+            out.push("<td class=\"tx-merchant\">${escape_html(match_txt)}</td>")
+            out.push("<td class=\"tx-acct\">${escape_html(act_txt)}</td>")
+            out.push("<td class=\"tx-actions\"><button type=\"button\" class=\"btn-subtle\" data-action=\"delete_rule\" data-tx=\"${r.id}\">Delete</button></td>")
+            out.push("</tr>")
+        }
+        out.push("</tbody></table></div>")
+    }
+    out.push("</div>")
+
+    // Recent sync runs
+    if !s.sync_status.recent_runs.is_empty() {
+        out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">Recent sync runs</h2></div>")
+        out.push("<div class=\"acct-list\">")
+        for run in s.sync_status.recent_runs {
+            let r_cls = if run.status == "ok" { "status-tag status-split" }
+                else if run.status == "partial" { "status-tag status-review" }
+                else { "status-tag status-err" }
+            out.push("<div class=\"inst-row\">")
+            out.push("<div><div class=\"acct-name\">${escape_html(format_provider_name(run.provider))}<span class=\"$r_cls\">${escape_html(run.status)}</span></div>")
+            if !run.error_message.is_empty() {
+                out.push("<div class=\"inst-err\">${escape_html(run.error_message)}</div>")
+            }
+            out.push("</div>")
+            out.push("<div class=\"acct-activity num\"><span>${run.accounts_seen} accounts</span><span>${run.tx_added} added</span><span>${run.tx_updated} updated</span></div>")
+            out.push("</div>")
+        }
+        out.push("</div></div>")
+    }
+
+    out.push("</section>")
+    out
+}
+
 pub fn render_app(s: AppState) -> str {
     let out = "<div class=\"shell\">"
     out.push(render_nav(s))
@@ -460,6 +649,8 @@ pub fn render_app(s: AppState) -> str {
         out.push(render_accounts(s))
     } else if s.route == "/transactions" {
         out.push(render_transactions(s))
+    } else if s.route == "/sync" {
+        out.push(render_sync_page(s))
     } else {
         out.push(render_overview(s))
     }

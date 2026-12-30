@@ -175,6 +175,16 @@ root.addEventListener('input', (e) => {
 });
 
 root.addEventListener('change', (e) => {
+  const fileEl = e.target.closest('[data-file]');
+  if (fileEl && fileEl.files && fileEl.files[0]) {
+    const file = fileEl.files[0];
+    const actionName = fileEl.dataset.file;
+    file.text().then((txt) => {
+      send({ action: actionName, value: txt });
+      fileEl.value = '';
+    }).catch(() => { /* ignore */ });
+    return;
+  }
   const el = e.target.closest('[data-change]');
   if (!el) return;
   send({

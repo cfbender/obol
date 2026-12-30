@@ -1,0 +1,398 @@
+namespace obol
+
+pub struct SimpleFinAccess {
+    pub base_url: str,
+    pub basic_auth: str,
+}
+
+/// Decodes a Base64-encoded SimpleFIN setup token into its https:// claim URL.
+pub fn decode_setup_token(token: str) -> Result<str, str> {
+    let trimmed = token.trim()
+    if trimmed.is_empty() { return .Err("setup token is empty") }
+    let .Some(decoded) = base64_decode_str(trimmed) else {
+        return .Err("setup token is not valid Base64")
+    }
+    let clean = decoded.trim()
+    if !clean.starts_with("https://") {
+        return .Err("SimpleFIN claim URL must use https://")
+    }
+    if clean.contains("@") || clean.contains("#") || clean.contains("\\") {
+        return .Err("SimpleFIN claim URL contains invalid characters")
+    }
+    .Ok(clean.clone())
+}
+
+/// Splits a SimpleFIN Access URL (`https://user:pass@host[:port]/path`) into a
+/// credential-free base URL and an HTTP Basic Authorization header value.
+pub fn parse_access_url(raw: str) -> Result<SimpleFinAccess, str> {
+    let trimmed = raw.trim()
+    if !trimmed.starts_with("https://") {
+        return .Err("SimpleFIN Access URL must use https://")
+    }
+    if trimmed.contains("#") || trimmed.contains("\\") {
+        return .Err("SimpleFIN Access URL contains invalid characters")
+    }
+    let rest = trimmed[8..]
+    let slash_idx = rest.find("/") ?? rest.len()
+    let authority = rest[..slash_idx]
+    let path_part = if slash_idx < rest.len() { rest[slash_idx..].clone() } else { "" }
+
+    let .Ok(at_idx) = (try authority.find("@")) else {
+        return .Err("SimpleFIN Access URL is missing user:password credentials")
+    }
+    let userinfo = authority[..at_idx]
+    let host_part = authority[at_idx + 1..]
+    if host_part.is_empty() || host_part.contains("@") {
+        return .Err("SimpleFIN Access URL has invalid host")
+    }
+    let .Ok(colon_idx) = (try userinfo.find(":")) else {
+        return .Err("SimpleFIN Access URL credentials must be user:password")
+    }
+    let user = url_decode(userinfo[..colon_idx].clone())
+    let pass = url_decode(userinfo[colon_idx + 1..].clone())
+    if user.is_empty() || pass.is_empty() {
+        return .Err("SimpleFIN Access URL credentials cannot be empty")
+    }
+
+    let cred = std.bytes.Bytes.new()
+    cred.push_str(user)
+    cred.push_byte(58u8)
+    cred.push_str(pass)
+    let encoded = std.enc.base64_str(cred.view_of(), .Standard)
+    let basic_auth = "Basic $encoded"
+
+    let clean_path = path_part.clone()
+    while clean_path.ends_with("/") {
+        clean_path = clean_path[..clean_path.len() - 1].clone()
+    }
+    let base_url = "https://$host_part$clean_path"
+    .Ok(SimpleFinAccess { base_url: move base_url, basic_auth: move basic_auth })
+}
+
+/// Divides [start_ts, end_ts] into sequential <=44-day windows so SimpleFIN Bridge
+/// requests stay safely inside its ~45-day range limit.
+pub fn plan_sync_slices(start_ts: i64, end_ts: i64) -> Vec<(i64, i64)> {
+    let out: Vec<(i64, i64)> = []
+    if end_ts <= start_ts { return move out }
+    let max_span: i64 = 44 * 86400
+    let cur = start_ts
+    while cur < end_ts {
+        let next = if cur + max_span < end_ts { cur + max_span } else { end_ts }
+        out.push((cur, next))
+        cur = next
+    }
+    move out
+}
+
+priv fn cursor_str(c: std.json.Cursor, key: str) -> str {
+    let val = c.field(key) ?? return ""
+    val.as_str() ?? ""
+}
+
+priv fn cursor_i64(c: std.json.Cursor, key: str) -> Option<i64> {
+    let val = c.field(key) ?? return .None
+    (try val.as_i64()).ok()
+}
+
+priv fn cursor_bool(c: std.json.Cursor, key: str) -> Option<bool> {
+    let val = c.field(key) ?? return .None
+    (try val.as_bool()).ok()
+}
+
+priv struct ConnInfo {
+    name: str,
+    domain: str,
+    ext_id: str,
+}
+
+priv fn extract_domain(url_or_domain: str) -> str {
+    let s = url_or_domain.trim()
+    if s.is_empty() { return "" }
+    let rest = if s.starts_with("https://") { s[8..].clone() }
+        else if s.starts_with("http://") { s[7..].clone() }
+        else { s.clone() }
+    let slash = rest.find("/") ?? rest.len()
+    rest[..slash].clone()
+}
+
+/// Parses a SimpleFIN AccountSet JSON payload (supporting both v1 `errors` + `org`
+/// and v2 `errlist` + `connections`) into a normalized `SyncBatch`.
+pub fn parse_simplefin_json(raw: [u8], now_s: i64) -> Result<SyncBatch, str> {
+    let root = std.json.Cursor.new(raw)
+
+    let errors: Vec<str> = []
+    if (try root.field("errors")) is .Ok(errs_v) {
+        let errs = errs_v
+        while (errs.next_elem() ?? .None) is .Some(item) {
+            if (try item.as_str()) is .Ok(msg) {
+                let t = msg.trim()
+                if !t.is_empty() { errors.push(t.clone()) }
+            }
+        }
+    }
+    if (try root.field("errlist")) is .Ok(errlist_v) {
+        let errlist = errlist_v
+        while (errlist.next_elem() ?? .None) is .Some(item) {
+            let msg = cursor_str(item, "msg")
+            let code = cursor_str(item, "code")
+            if !msg.is_empty() {
+                errors.push(if !code.is_empty() { "$code: $msg" } else { msg })
+            }
+        }
+    }
+
+    // Optional v2 connections map
+    let conns = Map.new<str, ConnInfo>()
+    if (try root.field("connections")) is .Ok(c_arr_v) {
+        let c_arr = c_arr_v
+        while (c_arr.next_elem() ?? .None) is .Some(item) {
+            let cid = cursor_str(item, "conn_id")
+            if cid.is_empty() { continue }
+            let org_name = cursor_str(item, "org_name")
+            let cname = if !org_name.is_empty() { org_name } else { cursor_str(item, "name") }
+            let dom = extract_domain(cursor_str(item, "org_url"))
+            let ext = if !dom.is_empty() { dom.clone() } else { cursor_str(item, "org_id") }
+            conns.insert(cid, ConnInfo { name: cname, domain: dom, ext_id: ext })
+        }
+    }
+
+    let accounts: Vec<SyncAccount> = []
+    let .Ok(accts_v) = (try root.field("accounts")) else {
+        return .Err("SimpleFIN response missing accounts array")
+    }
+    let accts_cur = accts_v
+
+    while (accts_cur.next_elem() ?? .None) is .Some(ac) {
+        let ext_id = cursor_str(ac, "id")
+        let name = cursor_str(ac, "name")
+        if ext_id.is_empty() && name.is_empty() { continue }
+        let currency = cursor_str(ac, "currency")
+        if currency.is_empty() { currency = "USD" }
+
+        let inst_name = ""
+        let inst_domain = ""
+        let inst_ext = ""
+        if (try ac.field("org")) is .Ok(org) {
+            inst_domain = cursor_str(org, "domain")
+            inst_name = cursor_str(org, "name")
+            inst_ext = if !inst_domain.is_empty() { inst_domain.clone() }
+                else {
+                    let oid = cursor_str(org, "id")
+                    if !oid.is_empty() { oid } else { inst_name.clone() }
+                }
+        } else {
+            let cid = cursor_str(ac, "conn_id")
+            if !cid.is_empty() && conns.lookup(cid) is .Some(info) {
+                inst_name = info.name.clone()
+                inst_domain = info.domain.clone()
+                inst_ext = info.ext_id.clone()
+            } else {
+                inst_name = cursor_str(ac, "conn_name")
+                inst_ext = inst_name.clone()
+            }
+        }
+
+        let bal_str = cursor_str(ac, "balance")
+        let bal_cents: Option<i64> = if !bal_str.is_empty() { (try parse_cents(bal_str)).ok() } else { .None }
+        let avail_str = cursor_str(ac, "available-balance")
+        let avail_cents: Option<i64> = if !avail_str.is_empty() { (try parse_cents(avail_str)).ok() } else { .None }
+        let bal_ts = cursor_i64(ac, "balance-date") ?? now_s
+        let bal_date = if bal_ts > 0 { unix_to_ymd(bal_ts) } else { unix_to_ymd(now_s) }
+
+        let acct_type = infer_account_type("$inst_name $name")
+        if acct_type == "other" && bal_cents is .Some(b) && b < 0 {
+            acct_type = "credit"
+        }
+
+        let txs: Vec<SyncTransaction> = []
+        if (try ac.field("transactions")) is .Ok(t_arr_v) {
+            let t_arr = t_arr_v
+            while (t_arr.next_elem() ?? .None) is .Some(tc) {
+                let tid = cursor_str(tc, "id")
+                let amt_s = cursor_str(tc, "amount")
+                let .Some(amt_cents) = (try parse_cents(amt_s)).ok() else { continue }
+                let posted_ts = cursor_i64(tc, "posted") ?? 0
+                let auth_ts = cursor_i64(tc, "transacted_at") ?? 0
+                let pend_flag = cursor_bool(tc, "pending") ?? false
+                let is_pending = pend_flag || posted_ts == 0
+
+                let posted_date = if posted_ts > 0 { unix_to_ymd(posted_ts) } else { "" }
+                let auth_date = if auth_ts > 0 { unix_to_ymd(auth_ts) } else { "" }
+                let eff_date = if !posted_date.is_empty() { posted_date.clone() }
+                    else if !auth_date.is_empty() { auth_date.clone() }
+                    else { unix_to_ymd(now_s) }
+
+                let desc = cursor_str(tc, "description")
+                let payee = cursor_str(tc, "payee")
+                let memo = cursor_str(tc, "memo")
+                let merch = if !payee.trim().is_empty() { payee.trim() } else { desc.trim() }
+
+                txs.push(SyncTransaction {
+                    external_id: move tid,
+                    date: move eff_date,
+                    posted_date: move posted_date,
+                    authorized_date: move auth_date,
+                    amount_cents: amt_cents,
+                    merchant_name: move merch,
+                    raw_description: move desc,
+                    notes: move memo,
+                    is_pending,
+                    import_source: "simplefin",
+                })
+            }
+        }
+
+        accounts.push(SyncAccount {
+            institution_external_id: move inst_ext,
+            institution_name: move inst_name,
+            institution_domain: move inst_domain,
+            external_id: move ext_id,
+            name: move name,
+            account_type: move acct_type,
+            currency: move currency,
+            balance_cents: bal_cents,
+            available_balance_cents: avail_cents,
+            balance_date: move bal_date,
+            transactions: move txs,
+        })
+    }
+
+    .Ok(SyncBatch {
+        provider: "simplefin",
+        accounts: move accounts,
+        errors: move errors,
+    })
+}
+
+priv fn merge_batches(mut dst: SyncBatch, src: SyncBatch) {
+    for err in src.errors {
+        if !dst.errors.contains(err) {
+            dst.errors.push(err.clone())
+        }
+    }
+    for acct in src.accounts {
+        let found_idx: Option<u64> = .None
+        for i in 0..dst.accounts.len() {
+            if dst.accounts[i].institution_external_id == acct.institution_external_id
+                && dst.accounts[i].external_id == acct.external_id
+            {
+                found_idx = .Some(i)
+                break
+            }
+        }
+        match found_idx {
+            .Some(idx) => {
+                if acct.balance_cents.is_some() {
+                    dst.accounts[idx].balance_cents = acct.balance_cents
+                    dst.accounts[idx].available_balance_cents = acct.available_balance_cents
+                    dst.accounts[idx].balance_date = acct.balance_date.clone()
+                }
+                for tx in acct.transactions {
+                    dst.accounts[idx].transactions.push(tx.clone())
+                }
+            }
+            .None => dst.accounts.push(acct.clone())
+        }
+    }
+}
+
+/// Claims a one-time SimpleFIN Setup Token over verified TLS + SSRF check and
+/// stores the resulting Access URL in `out_path` with 0600 permissions.
+pub fn claim_simplefin_token(
+    token: str,
+    out_path: str,
+    extra_ca_pem: str,
+    allow_private: bool,
+) -> Result<(), str> needs { OpenSSL, std.sys.Net, std.sys.Clock } {
+    let claim_url = match decode_setup_token(token) {
+        .Ok(u) => move u
+        .Err(e) => return .Err(move e)
+    }
+    let reply = match https_request(.Post, claim_url, "", "", 20000, 16384, extra_ca_pem, allow_private) {
+        .Ok(r) => move r
+        .Err(e) => return .Err(move e)
+    }
+    if reply.status == 403 {
+        return .Err("SimpleFIN rejected token (HTTP 403): invalid or already claimed")
+    }
+    if reply.status != 200 {
+        return .Err("SimpleFIN claim failed with HTTP ${reply.status}")
+    }
+    let access_url = (std.text.from_utf8_slice(reply.body.view_of()) ?? return .Err("SimpleFIN returned non-UTF-8 Access URL")).trim()
+    defer { std.text.zeroize(mut access_url) }
+
+    // Validate the returned Access URL before writing it to disk
+    let _ = match parse_access_url(access_url) {
+        .Ok(parsed) => move parsed
+        .Err(e) => return .Err(move e)
+    }
+    if !write_secret_file(out_path, "$access_url\n") {
+        return .Err("failed writing SimpleFIN Access URL secret file")
+    }
+    .Ok(())
+}
+
+priv fn fail_sync(mut db: bsqlite.Database, msg: str, now_s: i64) -> Result<SyncReport, str>
+    needs { std.sys.Fs } {
+    match try record_sync_failure(mut db, "simplefin", msg, now_s) {
+        .Ok(_) => {}
+        .Err(_) => {}
+    }
+    .Err(msg.clone())
+}
+
+/// Runs a full SimpleFIN sync using the Access URL stored in `access_url_file`,
+/// slicing `days` into <=44-day windows and reconciling into SQLite.
+pub fn sync_simplefin_from_file(
+    mut db: bsqlite.Database,
+    access_url_file: str,
+    days: i64,
+    now_s: i64,
+    extra_ca_pem: str,
+    allow_private: bool,
+) -> Result<SyncReport, str> needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let raw_file = match try std.sys.Fs.read(access_url_file) {
+        .Ok(b) => move b
+        .Err(_) => return .Err("could not read SimpleFIN Access URL file")
+    }
+    let raw_url = (std.text.from_utf8_slice(raw_file.view_of()) ?? return .Err("SimpleFIN secret file is not valid UTF-8")).trim()
+    defer { std.text.zeroize(mut raw_url) }
+
+    let access = match parse_access_url(raw_url) {
+        .Ok(a) => move a
+        .Err(e) => return .Err(move e)
+    }
+    defer { std.text.zeroize(mut access.basic_auth) }
+
+    let lookback = if days < 1 { 30 } else if days > 365 { 365 } else { days }
+    let slices = plan_sync_slices(now_s - lookback * 86400, now_s + 86400)
+    let merged = SyncBatch { provider: "simplefin" }
+
+    for (s_ts, e_ts) in slices {
+        let req_url = "${access.base_url}/accounts?start-date=$s_ts&end-date=$e_ts&pending=1"
+        let reply = match https_request(.Get, req_url, access.basic_auth, "", 30000, 16 * 1024 * 1024, extra_ca_pem, allow_private) {
+            .Ok(r) => move r
+            .Err(e) => return fail_sync(mut db, e, now_s)
+        }
+        if reply.status == 402 {
+            return fail_sync(mut db, "SimpleFIN payment required (HTTP 402)", now_s)
+        }
+        if reply.status == 403 {
+            return fail_sync(mut db, "SimpleFIN authentication failed (HTTP 403): access may be revoked", now_s)
+        }
+        if reply.status != 200 {
+            return fail_sync(mut db, "SimpleFIN returned HTTP ${reply.status}", now_s)
+        }
+        let slice_batch = match parse_simplefin_json(reply.body.view_of(), now_s) {
+            .Ok(b) => move b
+            .Err(e) => return fail_sync(mut db, e, now_s)
+        }
+        merge_batches(mut merged, slice_batch)
+    }
+
+    let rec: Option<SyncReport> = try reconcile_batch(mut db, merged, now_s)
+    match move rec {
+        .Some(rep) => .Ok(move rep)
+        .None => fail_sync(mut db, "failed to write reconciled SimpleFIN batch to SQLite", now_s)
+    }
+}

@@ -188,3 +188,93 @@ pub fn normalize_date(raw: str) -> str fails { std.Malformed } {
     push_padded(mut out, day, 2u64)
     out
 }
+
+/// Converts a Unix timestamp in seconds to a canonical UTC "YYYY-MM-DD" string
+/// using Howard Hinnant's exact civil-from-days algorithm.
+pub fn unix_to_ymd(ts: i64) -> str {
+    let z: i64 = if ts >= 0 { ts / 86400 } else { (ts - 86399) / 86400 } + 719468
+    let era: i64 = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe: i64 = z - era * 146097
+    let yoe: i64 = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y: i64 = yoe + era * 400
+    let doy: i64 = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp: i64 = (5 * doy + 2) / 153
+    let d: i64 = doy - (153 * mp + 2) / 5 + 1
+    let m: i64 = if mp < 10 { mp + 3 } else { mp - 9 }
+    let year: i64 = if m <= 2 { y + 1 } else { y }
+    let out = ""
+    if year >= 0 {
+        push_padded(mut out, year.to_u64(), 4u64)
+    } else {
+        out.push("1970")
+    }
+    out.push("-")
+    push_padded(mut out, m.to_u64(), 2u64)
+    out.push("-")
+    push_padded(mut out, d.to_u64(), 2u64)
+    out
+}
+
+/// Converts a canonical "YYYY-MM-DD" date into signed days since 1970-01-01.
+pub fn ymd_to_days(ymd: str) -> Option<i64> {
+    let parts = ymd.trim().split("-")
+    if parts.len() != 3 { return .None }
+    let y_u = (try parse_small_u64(parts[0])).ok() ?? return .None
+    let m_u = (try parse_small_u64(parts[1])).ok() ?? return .None
+    let d_u = (try parse_small_u64(parts[2])).ok() ?? return .None
+    if m_u < 1u64 || m_u > 12u64 || d_u < 1u64 || d_u > 31u64 { return .None }
+    let y: i64 = if m_u <= 2u64 { y_u.to_i64() - 1 } else { y_u.to_i64() }
+    let era: i64 = if y >= 0 { y / 400 } else { (y - 399) / 400 }
+    let yoe: i64 = y - era * 400
+    let m_adj: i64 = if m_u > 2u64 { m_u.to_i64() - 3 } else { m_u.to_i64() + 9 }
+    let doy: i64 = (153 * m_adj + 2) / 5 + d_u.to_i64() - 1
+    let doe: i64 = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    .Some(era * 146097 + doe - 719468)
+}
+
+priv fn b64_val(b: u8) -> Option<u8> {
+    if b >= 65u8 && b <= 90u8 { return .Some(b - 65u8) }
+    if b >= 97u8 && b <= 122u8 { return .Some(b - 71u8) }
+    if b >= 48u8 && b <= 57u8 { return .Some(b + 4u8) }
+    if b == 43u8 || b == 45u8 { return .Some(62u8) }
+    if b == 47u8 || b == 95u8 { return .Some(63u8) }
+    .None
+}
+
+/// Decodes standard or URL-safe Base64 into UTF-8 text (ignoring ASCII whitespace).
+pub fn base64_decode_str(raw: str) -> Option<str> {
+    let vals: Vec<u8> = []
+    let saw_pad = false
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if is_ascii_space(b) { continue }
+        if b == 61u8 {
+            saw_pad = true
+            continue
+        }
+        if saw_pad { return .None }
+        let .Some(v) = b64_val(b) else { return .None }
+        vals.push(v)
+    }
+    if vals.is_empty() || vals.len() % 4 == 1 { return .None }
+    let out = std.bytes.Bytes.with_capacity((vals.len() * 3) / 4)
+    let i = 0u64
+    while i + 4 <= vals.len() {
+        let n0 = vals[i]
+        let n1 = vals[i + 1]
+        let n2 = vals[i + 2]
+        let n3 = vals[i + 3]
+        out.push_byte((n0 << 2u8) | (n1 >> 4u8))
+        out.push_byte(((n1 & 15u8) << 4u8) | (n2 >> 2u8))
+        out.push_byte(((n2 & 3u8) << 6u8) | n3)
+        i = i + 4
+    }
+    let rem = vals.len() - i
+    if rem == 2 {
+        out.push_byte((vals[i] << 2u8) | (vals[i + 1] >> 4u8))
+    } else if rem == 3 {
+        out.push_byte((vals[i] << 2u8) | (vals[i + 1] >> 4u8))
+        out.push_byte(((vals[i + 1] & 15u8) << 4u8) | (vals[i + 2] >> 2u8))
+    }
+    (try out.to_str()).ok()
+}
