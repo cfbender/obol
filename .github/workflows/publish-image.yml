@@ -1,0 +1,90 @@
+name: Publish image
+
+# Called only after the complete CI suite passes. No PR or manual entry point.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'cfbender/obol'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE: ghcr.io/cfbender/obol
+      REVISION: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v4
+      - name: Build the image to publish
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          platforms: linux/amd64
+          load: true
+          push: false
+          tags: |
+            ${{ env.IMAGE }}:sha-${{ github.sha }}
+            ${{ env.IMAGE }}:latest
+          labels: |
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.source=https://github.com/cfbender/obol
+          cache-from: type=gha
+          cache-to: type=gha,mode=min
+      - name: Smoke-test the exact image before publishing
+        run: |
+          tmp_dir=$(mktemp -d)
+          trap 'docker rm -f obol-publish-smoke >/dev/null 2>&1 || true; sudo rm -rf "$tmp_dir"' EXIT
+          install -d -m 0750 "$tmp_dir/data" "$tmp_dir/secrets"
+          sudo chown 10001:10001 "$tmp_dir/data"
+          sudo chown root:10001 "$tmp_dir/secrets"
+          docker run -d --name obol-publish-smoke \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --pids-limit 256 \
+            --memory 512m \
+            --tmpfs /tmp:size=16m,mode=1777,noexec,nosuid,nodev \
+            -p 127.0.0.1:18081:8080 \
+            -v "$tmp_dir/data:/data" \
+            -v "$tmp_dir/secrets:/run/secrets:ro" \
+            "$IMAGE:sha-$REVISION"
+          ready=0
+          for _ in $(seq 1 20); do
+            if docker exec obol-publish-smoke /usr/local/bin/obol healthcheck >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker logs obol-publish-smoke
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:18081/healthz | grep -q '"ok"'
+          curl -fsS http://127.0.0.1:18081/plan | grep -q 'Obol'
+          curl -fsSI http://127.0.0.1:18081/assets/obol.wasm | grep -qi 'application/wasm'
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Publish commit tag, then latest
+        run: |
+          docker push "$IMAGE:sha-$REVISION"
+          docker push "$IMAGE:latest"
+          digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$IMAGE:sha-$REVISION")
+          docker pull "$digest"
+          test "$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$digest")" = "$REVISION"
+          docker run --rm --network none --read-only --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            "$digest" --help >/dev/null
+          echo "Published \`$IMAGE:sha-$REVISION\` and \`$IMAGE:latest\` (linux/amd64)." >> "$GITHUB_STEP_SUMMARY"
+          echo "Pin deployments to \`$digest\`." >> "$GITHUB_STEP_SUMMARY"

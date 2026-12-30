@@ -1,0 +1,94 @@
+# Build, lint, test, and smoke-test Obol (native Blood + Wasm + hardened container).
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  blood:
+    name: Blood check, lint, and tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install toolchain dependencies and Blood 0.0.28
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang lld libssl-dev
+          ./.agents/setup
+      - name: Shellcheck scripts
+        run: shellcheck .agents/setup wasm/build.sh
+      - name: Native check, lint, tests, and release build
+        run: |
+          blood check --all-errors
+          blood lint
+          blood test --release
+          blood build obol.main --release -o obol
+      - name: Wasm check, lint, tests, and build
+        run: ./wasm/build.sh
+
+  container:
+    name: Docker image and Compose smoke test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate Compose configuration
+        run: |
+          docker compose --env-file deploy/env.example -f deploy/compose.yaml config --quiet
+      - name: Build and run Docker test stage
+        run: |
+          docker build --target tests -t obol:tests .
+      - name: Build and smoke-test hardened runtime image
+        run: |
+          docker build -t obol:smoke .
+          tmp_dir=$(mktemp -d)
+          trap 'docker rm -f obol-smoke >/dev/null 2>&1 || true; sudo rm -rf "$tmp_dir"' EXIT
+          install -d -m 0750 "$tmp_dir/data" "$tmp_dir/secrets"
+          sudo chown 10001:10001 "$tmp_dir/data"
+          sudo chown root:10001 "$tmp_dir/secrets"
+          docker run -d --name obol-smoke \
+            --read-only \
+            --cap-drop ALL \
+            --security-opt no-new-privileges:true \
+            --pids-limit 256 \
+            --memory 512m \
+            --tmpfs /tmp:size=16m,mode=1777,noexec,nosuid,nodev \
+            -p 127.0.0.1:18080:8080 \
+            -v "$tmp_dir/data:/data" \
+            -v "$tmp_dir/secrets:/run/secrets:ro" \
+            obol:smoke
+          ready=0
+          for _ in $(seq 1 20); do
+            if docker exec obol-smoke /usr/local/bin/obol healthcheck >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 0.5
+          done
+          if [ "$ready" -ne 1 ]; then
+            docker logs obol-smoke
+            exit 1
+          fi
+          curl -fsS http://127.0.0.1:18080/healthz | grep -q '"ok"'
+          curl -fsS http://127.0.0.1:18080/plan | grep -q 'Obol'
+          curl -fsSI http://127.0.0.1:18080/assets/obol.wasm | grep -qi 'application/wasm'
+          curl -fsS http://127.0.0.1:18080/api/v1/budgets | grep -q '"items"'
+          curl -fsS http://127.0.0.1:18080/api/v1/holdings | grep -q '"holdings"'
+
+  publish:
+    name: Publish GHCR image
+    needs: [blood, container]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'cfbender/obol'
+    permissions:
+      contents: read
+      packages: write
+    uses: ./.github/workflows/publish-image.yml
