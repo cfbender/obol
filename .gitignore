@@ -1,0 +1,8 @@
+# Obol build outputs and local databases
+/obol
+/native/obol
+*.db
+*.db-wal
+*.db-shm
+.blood/
+.DS_Store

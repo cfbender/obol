@@ -1,0 +1,213 @@
+namespace obol
+
+@derive(std.Json)
+pub struct HealthResponse {
+    pub status: str,
+}
+
+@derive(std.Json)
+pub struct ApiError {
+    pub error: str,
+}
+
+priv fn hex_val(b: u8) -> Option<u8> {
+    if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
+    if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
+    if b >= 97u8 && b <= 102u8 { return .Some(b - 87u8) }
+    .None
+}
+
+pub fn url_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i = 0u64
+    let n = s.len()
+    while i < n {
+        let b = s.byte(i)
+        if b == 43u8 {
+            out.push_byte(32u8)
+            i = i + 1
+        } else if b == 37u8 && i + 2 < n {
+            if hex_val(s.byte(i + 1)) is .Some(hi) && hex_val(s.byte(i + 2)) is .Some(lo) {
+                out.push_byte(hi * 16u8 + lo)
+                i = i + 3
+            } else {
+                out.push_byte(b)
+                i = i + 1
+            }
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    (try out.to_str()).ok() ?? s.clone()
+}
+
+pub fn parse_query_map(query: str) -> Map<str, str> {
+    let map = Map.new<str, str>()
+    if query.is_empty() { return move map }
+    for pair in query.split("&") {
+        if pair.is_empty() { continue }
+        let parts = pair.split("=")
+        let k = url_decode(parts[0])
+        let v = if parts.len() > 1 { url_decode(parts[1]) } else { "" }
+        map.insert(move k, move v)
+    }
+    move map
+}
+
+priv fn parse_opt_i64(q: Map<str, str>, key: str) -> Option<i64> {
+    let .Some(raw) = q.lookup(key) else { return .None }
+    let trimmed = raw.trim()
+    if trimmed.is_empty() { return .None }
+    (try std.num.parse_i64(trimmed)).ok()
+}
+
+priv fn parse_opt_bool(q: Map<str, str>, key: str) -> Option<bool> {
+    let .Some(raw) = q.lookup(key) else { return .None }
+    let low = std.text.ascii_lower_str(raw.trim())
+    if low == "true" || low == "1" { return .Some(true) }
+    if low == "false" || low == "0" { return .Some(false) }
+    .None
+}
+
+pub fn route_get(mut db: bsqlite.Database, path: str, query: str) -> http.Response needs { std.sys.Fs } {
+    if path == "/healthz" {
+        return http.Response.json(200, HealthResponse { status: "ok" })
+    }
+    if path == "/api/v1/accounts" {
+        let res: Option<AccountsResponse> = try list_accounts(mut db)
+        return match res {
+            .Some(v) => http.Response.json(200, v)
+            .None => http.Response.json(500, ApiError { error: "failed to load accounts" })
+        }
+    }
+    if path == "/api/v1/categories" {
+        let res: Option<CategoriesResponse> = try list_categories(mut db)
+        return match res {
+            .Some(v) => http.Response.json(200, v)
+            .None => http.Response.json(500, ApiError { error: "failed to load categories" })
+        }
+    }
+    if path == "/api/v1/transactions" {
+        let q = parse_query_map(query)
+        let filter = TxFilter {
+            account_id: parse_opt_i64(q, "account_id"),
+            category_id: parse_opt_i64(q, "category_id"),
+            from_date: q.lookup("from") ?? "",
+            to_date: q.lookup("to") ?? "",
+            search: q.lookup("q") ?? "",
+            needs_review: parse_opt_bool(q, "needs_review"),
+            include_hidden: parse_opt_bool(q, "include_hidden") ?? false,
+            limit: parse_opt_i64(q, "limit") ?? 100,
+            offset: parse_opt_i64(q, "offset") ?? 0,
+        }
+        let res: Option<TransactionsResponse> = try list_transactions(mut db, filter)
+        return match res {
+            .Some(v) => http.Response.json(200, v)
+            .None => http.Response.json(500, ApiError { error: "failed to load transactions" })
+        }
+    }
+    if path == "/api/v1/net-worth" {
+        let q = parse_query_map(query)
+        let from_date = q.lookup("from") ?? ""
+        let to_date = q.lookup("to") ?? ""
+        let res: Option<NetWorthResponse> = try net_worth_series(mut db, from_date, to_date)
+        return match res {
+            .Some(v) => http.Response.json(200, v)
+            .None => http.Response.json(500, ApiError { error: "failed to compute net worth" })
+        }
+    }
+    if path == "/api/v1/cashflow" {
+        let q = parse_query_map(query)
+        let from_month = q.lookup("from") ?? ""
+        let to_month = q.lookup("to") ?? ""
+        let res: Option<CashflowResponse> = try monthly_cashflow(mut db, from_month, to_month)
+        return match res {
+            .Some(v) => http.Response.json(200, v)
+            .None => http.Response.json(500, ApiError { error: "failed to compute cashflow" })
+        }
+    }
+    http.Response.json(404, ApiError { error: "not found" })
+}
+
+pub layer ObolApp(db_path: str, allowed_origin: str): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", 1)?
+        b.add(.Get, "/api/v1/accounts", 2)?
+        b.add(.Get, "/api/v1/categories", 3)?
+        b.add(.Get, "/api/v1/transactions", 4)?
+        b.add(.Get, "/api/v1/net-worth", 5)?
+        b.add(.Get, "/api/v1/cashflow", 6)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if (req.header("sec-fetch-site") ?? "") == "cross-site" {
+            return http.Response.json(403, ApiError { error: "cross-site requests are forbidden" })
+        }
+        let origin = req.header("origin") ?? ""
+        if !origin.is_empty() && !allowed_origin.is_empty() && origin != allowed_origin {
+            return http.Response.json(403, ApiError { error: "origin not allowed" })
+        }
+        if http.unmatched_response(req) is .Some(unmatched) {
+            return move unmatched
+        }
+        let path = std.text.from_utf8_slice(req.path()) ?? ""
+        let query = std.text.from_utf8_slice(req.query()) ?? ""
+        if path == "/healthz" {
+            return http.Response.json(200, HealthResponse { status: "ok" })
+        }
+        let opened = try bsqlite.Database.open_rw(db_path)
+        let .Ok(db) = move opened else {
+            return http.Response.json(500, ApiError { error: "database unavailable" })
+        }
+        defer db.close()
+        if (try configure_db(mut db)).is_err() {
+            return http.Response.json(500, ApiError { error: "database configuration failed" })
+        }
+        route_get(mut db, path, query)
+    }
+}
+
+pub fn parse_ipv4(text: str) -> Option<u32> {
+    let parts = text.split(".")
+    if parts.len() != 4 { return .None }
+    let a = (try std.num.parse_u64(parts[0])).ok() ?? return .None
+    let b = (try std.num.parse_u64(parts[1])).ok() ?? return .None
+    let c = (try std.num.parse_u64(parts[2])).ok() ?? return .None
+    let d = (try std.num.parse_u64(parts[3])).ok() ?? return .None
+    if a > 255u64 || b > 255u64 || c > 255u64 || d > 255u64 { return .None }
+    .Some(((a << 24u64) | (b << 16u64) | (c << 8u64) | d).to_u32())
+}
+
+pub fn run_server(db_path: str, host: str, port: u16, public_origin: str) -> u8
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let .Some(addr) = parse_ipv4(host) else {
+        std.sys.Stdio.eprintln("Invalid IPv4 bind address: $host")
+        return 2
+    }
+    let now_s = std.sys.Clock.wall().ns / 1000000000
+    let init_res = try open_db(db_path, now_s)
+    match move init_res {
+        .Ok(db) => db.close()
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Failed to open or migrate database: $db_path")
+            return 1
+        }
+    }
+    let allowed = if !public_origin.is_empty() { public_origin } else { "http://$host:$port" }
+    std.sys.Stdio.write_out("obol listening on http://$host:$port (db: $db_path)\n")?
+    provide { ObolApp(db_path, allowed) } {
+        let served: Option<()> = try http.serve_with(
+            port,
+            http.ServeOptions { addr },
+            |_ms: u64| -> http.TickAction { http.TickAction.Continue },
+        )
+        match served {
+            .Some(_) => 0
+            .None => {
+                std.sys.Stdio.eprintln("HTTP server stopped with error")
+                1
+            }
+        }
+    }
+}

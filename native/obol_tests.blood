@@ -1,0 +1,256 @@
+namespace obol
+
+test "parse_cents handles signs currency commas parens and rounding" {
+    assert parse_cents("0")? == 0
+    assert parse_cents("100")? == 10000
+    assert parse_cents("-45.20")? == -4520
+    assert parse_cents("$1,234.56")? == 123456
+    assert parse_cents("-$12.34")? == -1234
+    assert parse_cents("$-12.34")? == -1234
+    assert parse_cents("($98.76)")? == -9876
+    assert parse_cents("12.5")? == 1250
+    assert parse_cents("12.345")? == 1235
+    assert parse_cents("-12.345")? == -1235
+    assert parse_cents("0.04")? == 4
+
+    assert format_cents(0) == "0.00"
+    assert format_cents(-4520) == "-45.20"
+    assert format_cents(5) == "0.05"
+    assert format_cents(123456) == "1234.56"
+
+    assert (try parse_cents("")).is_err()
+    assert (try parse_cents("abc")).is_err()
+    assert (try parse_cents("12.3.4")).is_err()
+    assert (try parse_cents("$")).is_err()
+    assert (try parse_cents("99999999999999999999")).is_err()
+}
+
+test "normalize_date validates calendar bounds and formats" {
+    assert normalize_date("2026-12-30")? == "2026-12-30"
+    assert normalize_date("2026/2/5")? == "2026-02-05"
+    assert normalize_date("02/29/2024")? == "2024-02-29"
+    assert normalize_date("12/5/2026")? == "2026-12-05"
+
+    assert (try normalize_date("02/29/2025")).is_err()
+    assert (try normalize_date("2026-04-31")).is_err()
+    assert (try normalize_date("2026-13-01")).is_err()
+    assert (try normalize_date("not-a-date")).is_err()
+}
+
+test "schema enforces migrations checks foreign keys and partial unique index" {
+    provide { std.sys.Host } {
+        let db = open_memory_db(1700000000)?
+        defer db.close()
+
+        let mig = db.query("SELECT version FROM schema_migrations")?
+        assert mig.len() == 1
+        assert cell_i64(mig, 0, 0)? == SCHEMA_VERSION
+
+        // Invalid account type violates CHECK constraint
+        assert (try db.exec(
+            "INSERT INTO accounts (name, type, created_at) VALUES ('Bad', 'crypto', 1)",
+        )).is_err()
+
+        // Bogus account_id violates FOREIGN KEY constraint
+        assert (try db.exec(
+            "INSERT INTO transactions (account_id, date, amount_cents, merchant_name, raw_description, import_source, created_at, updated_at) VALUES (999, '2026-01-01', -100, 'X', 'X', 'manual', 1, 1)",
+        )).is_err()
+
+        // Create a valid account and verify partial unique index on external_id
+        let _ = db.exec("INSERT INTO accounts (name, type, created_at) VALUES ('Ally Checking', 'checking', 1)")?
+        let aid = db.last_insert_rowid()
+
+        // Multiple NULL external_ids are allowed (manual entries)
+        let _ = db.exec_params(
+            "INSERT INTO transactions (account_id, external_id, date, amount_cents, merchant_name, raw_description, import_source, created_at, updated_at) VALUES (?, NULL, '2026-01-01', -500, 'Cash', 'Cash', 'manual', 1, 1)",
+            [bsqlite.OwnedVal.Int(aid)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO transactions (account_id, external_id, date, amount_cents, merchant_name, raw_description, import_source, created_at, updated_at) VALUES (?, NULL, '2026-01-01', -500, 'Cash', 'Cash', 'manual', 1, 1)",
+            [bsqlite.OwnedVal.Int(aid)],
+        )?
+
+        // Duplicate non-NULL (account_id, external_id) is rejected
+        let _ = db.exec_params(
+            "INSERT INTO transactions (account_id, external_id, date, amount_cents, merchant_name, raw_description, import_source, created_at, updated_at) VALUES (?, 'ext-1', '2026-01-01', -500, 'Coffee', 'Coffee', 'simplefin', 1, 1)",
+            [bsqlite.OwnedVal.Int(aid)],
+        )?
+        assert (try db.exec_params(
+            "INSERT INTO transactions (account_id, external_id, date, amount_cents, merchant_name, raw_description, import_source, created_at, updated_at) VALUES (?, 'ext-1', '2026-01-01', -500, 'Coffee', 'Coffee', 'simplefin', 1, 1)",
+            [bsqlite.OwnedVal.Int(aid)],
+        )).is_err()
+    }
+}
+
+test "monarch transactions import handles UTF-8 duplicates tags and idempotency" {
+    provide { std.sys.Host } {
+        let db = open_memory_db(1700000000)?
+        defer db.close()
+
+        let sample = r#"Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags
+2026-03-01,"Whole Foods, Market",Groceries,Chase Sapphire Reserve,"WHOLEFDS #102",weekly shop,-124.50,"Groceries,Shared"
+2026-03-02,Café Grumpy,Coffee,Chase Sapphire Reserve,CAFE GRUMPY NYC,,-$5.50,
+2026-03-02,Café Grumpy,Coffee,Chase Sapphire Reserve,CAFE GRUMPY NYC,,-$5.50,
+2026-03-05,Acme Payroll,Paychecks,Ally Checking,ACME CORP DIRECT DEP,,3500.00,
+2026-03-06,Chase Payment,Credit Card Payment,Ally Checking,CHASE EPAY,,-135.50,
+2026-03-06,Payment Thank You,Credit Card Payment,Chase Sapphire Reserve,PAYMENT THANK YOU,,135.50,
+"#
+
+        let bytes = std.bytes.of_str(sample)
+        let first = import_monarch_transactions(mut db, bytes.view_of(), 1700000100)?
+        assert first.rows_read == 6
+        assert first.rows_added == 6
+        assert first.rows_skipped == 0
+        assert first.accounts_created == 2
+        assert first.categories_created == 4
+
+        // Re-importing the identical CSV is strictly idempotent
+        let second = import_monarch_transactions(mut db, bytes.view_of(), 1700000200)?
+        assert second.rows_read == 6
+        assert second.rows_added == 0
+        assert second.rows_skipped == 6
+        assert second.accounts_created == 0
+        assert second.categories_created == 0
+
+        // Verify account types inferred accurately
+        let accts = list_accounts(mut db)?
+        assert accts.accounts.len() == 2
+        assert accts.accounts[0].name == "Ally Checking"
+        assert accts.accounts[0].account_type == "checking"
+        assert accts.accounts[1].name == "Chase Sapphire Reserve"
+        assert accts.accounts[1].account_type == "credit"
+
+        // Verify both same-day Café Grumpy transactions survived
+        let coffee = list_transactions(mut db, TxFilter { search: "grumpy" })?
+        assert coffee.total == 2
+        assert coffee.transactions.len() == 2
+        assert coffee.transactions[0].amount_cents == -550
+
+        // Verify tags attached to Whole Foods
+        let wf = list_transactions(mut db, TxFilter { search: "whole foods" })?
+        assert wf.total == 1
+        assert wf.transactions[0].tags.len() == 2
+        assert wf.transactions[0].tags[0] == "Groceries"
+        assert wf.transactions[0].tags[1] == "Shared"
+        assert wf.transactions[0].notes == "weekly shop"
+
+        // Verify monthly cashflow excludes Credit Card Payment (transfer kind)
+        let cf = monthly_cashflow(mut db, "2026-03", "2026-03")?
+        assert cf.months.len() == 1
+        assert cf.months[0].month == "2026-03"
+        assert cf.months[0].income_cents == 350000
+        assert cf.months[0].expense_cents == -13550
+        assert cf.months[0].net_cents == 336450
+    }
+}
+
+test "monarch balances import forward-fills net worth and supports negate" {
+    provide { std.sys.Host } {
+        let db = open_memory_db(1700000000)?
+        defer db.close()
+
+        // Combined export: Ally Checking has days 1,2,3; Optum HSA has days 1,3 (missing day 2)
+        let combined = r#"Date,Amount,Account
+2026-01-01,10000.00,Ally Checking
+2026-01-02,10500.00,Ally Checking
+2026-01-03,10200.00,Ally Checking
+2026-01-01,4000.00,Optum Bank HSA
+2026-01-03,4100.00,Optum Bank HSA
+"#
+        let c_bytes = std.bytes.of_str(combined)
+        let rep1 = import_monarch_balances(mut db, c_bytes.view_of(), "", false, 1700000100)?
+        assert rep1.rows_read == 5
+        assert rep1.accounts_created == 2
+
+        // Per-account credit card export with positive debt figures negated to liability sign
+        let card = r#"Date,Balance
+2026-01-01,1200.00
+2026-01-03,1500.00
+"#
+        let card_bytes = std.bytes.of_str(card)
+        let rep2 = import_monarch_balances(mut db, card_bytes.view_of(), "Amex Gold Card", true, 1700000200)?
+        assert rep2.rows_read == 2
+        assert rep2.accounts_created == 1
+
+        // Day 2 must forward-fill Optum ($4000) and Amex (-$1200), avoiding any cliff:
+        // Day 1: 10000 + 4000 - 1200 = 12800.00
+        // Day 2: 10500 + 4000 - 1200 = 13300.00
+        // Day 3: 10200 + 4100 - 1500 = 12800.00
+        let nw = net_worth_series(mut db, "", "")?
+        assert nw.points.len() == 3
+        assert nw.points[0].date == "2026-01-01"
+        assert nw.points[0].net_worth_cents == 1280000
+        assert nw.points[1].date == "2026-01-02"
+        assert nw.points[1].assets_cents == 1450000
+        assert nw.points[1].liabilities_cents == -120000
+        assert nw.points[1].net_worth_cents == 1330000
+        assert nw.points[2].date == "2026-01-03"
+        assert nw.points[2].net_worth_cents == 1280000
+        assert nw.latest_net_worth_cents == 1280000
+
+        // Latest snapshot also updates accounts.current_balance_cents
+        let accts = list_accounts(mut db)?
+        assert accts.total_assets_cents == 1430000
+        assert accts.total_liabilities_cents == -150000
+        assert accts.net_worth_cents == 1280000
+    }
+}
+
+test "http api serves json endpoints and enforces origin and method guards" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("obol-api-")?
+        defer { let _ = try dir.close() }
+        let db_path = dir.join("obol.db")?
+
+        {
+            let db = open_db(db_path, 1700000000)?
+            defer db.close()
+            let tx_csv = std.bytes.of_str(
+                "Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags\n2026-04-10,Trader Joe's,Groceries,Chase Freedom,TRADER JOES,,-$62.40,Food\n",
+            )
+            let _ = import_monarch_transactions(mut db, tx_csv.view_of(), 1700000000)?
+            let bal_csv = std.bytes.of_str("Date,Amount,Account\n2026-04-10,-62.40,Chase Freedom\n2026-04-10,5000.00,Marcus Savings\n")
+            let _ = import_monarch_balances(mut db, bal_csv.view_of(), "", false, 1700000000)?
+        }
+
+        provide { ObolApp(db_path, "http://127.0.0.1:8080") } {
+            let health = http.call(.Get, "/healthz")
+            assert health.status == 200
+            let h_val = std.json.decode<HealthResponse>(std.text.from_utf8_slice(health.body.as_bytes())?)?
+            assert h_val.status == "ok"
+
+            let acc_resp = http.call(.Get, "/api/v1/accounts")
+            assert acc_resp.status == 200
+            let acc = std.json.decode<AccountsResponse>(std.text.from_utf8_slice(acc_resp.body.as_bytes())?)?
+            assert acc.accounts.len() == 2
+            assert acc.net_worth_cents == 493760
+
+            let tx_resp = http.call(.Get, "/api/v1/transactions?q=trader+joe&limit=10")
+            assert tx_resp.status == 200
+            let txs = std.json.decode<TransactionsResponse>(std.text.from_utf8_slice(tx_resp.body.as_bytes())?)?
+            assert txs.total == 1
+            assert txs.transactions[0].merchant_name == "Trader Joe's"
+
+            let nw_resp = http.call(.Get, "/api/v1/net-worth")
+            assert nw_resp.status == 200
+            let nw = std.json.decode<NetWorthResponse>(std.text.from_utf8_slice(nw_resp.body.as_bytes())?)?
+            assert nw.latest_net_worth_cents == 493760
+
+            let cf_resp = http.call(.Get, "/api/v1/cashflow")
+            assert cf_resp.status == 200
+            let cf = std.json.decode<CashflowResponse>(std.text.from_utf8_slice(cf_resp.body.as_bytes())?)?
+            assert cf.months.len() == 1
+            assert cf.months[0].expense_cents == -6240
+
+            // Security guards and standard HTTP errors
+            let bad_origin = http.call(.Get, "/api/v1/accounts", "Origin: https://evil.example\r\n")
+            assert bad_origin.status == 403
+            let cross_site = http.call(.Get, "/api/v1/accounts", "Sec-Fetch-Site: cross-site\r\n")
+            assert cross_site.status == 403
+            let wrong_method = http.call(.Post, "/api/v1/accounts")
+            assert wrong_method.status == 405
+            let missing = http.call(.Get, "/api/v1/does-not-exist")
+            assert missing.status == 404
+        }
+    }
+}

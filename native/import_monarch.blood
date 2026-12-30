@@ -1,0 +1,395 @@
+namespace obol
+
+@derive(Copy, std.Json)
+pub struct ImportReport {
+    pub rows_read: i64 = 0,
+    pub rows_added: i64 = 0,
+    pub rows_skipped: i64 = 0,
+    pub accounts_created: i64 = 0,
+    pub categories_created: i64 = 0,
+}
+
+priv fn rec_field_str(rec: csv.OwnedRecord, idx: Option<u64>) -> str fails { std.Malformed } {
+    let .Some(i) = idx else { return "" }
+    if i >= rec.len() { return "" }
+    std.text.from_utf8_slice(rec.field(i))?
+}
+
+priv fn infer_account_type(name: str) -> str {
+    let low = std.text.ascii_lower_str(name)
+    if low.contains("hsa") { return "hsa" }
+    if low.contains("401k") || low.contains("401(k)") || low.contains("ira") || low.contains("vanguardplan") || low.contains("retirement") {
+        return "retirement"
+    }
+    if low.contains("brokerage") || low.contains("invest") || low.contains("schwab") { return "investment" }
+    if low.contains("saving") || low.contains("marcus") || low.contains("money market") { return "savings" }
+    if low.contains("checking") { return "checking" }
+    if low.contains("loan") || low.contains("mortgage") || low.contains("auto") { return "loan" }
+    if low.contains("card") || low.contains("visa") || low.contains("mastercard") || low.contains("amex") ||
+       low.contains("sapphire") || low.contains("freedom") || low.contains("barclay") || low.contains("credit") {
+        return "credit"
+    }
+    "other"
+}
+
+priv fn infer_category_kind(name: str, amount_cents: i64) -> str {
+    let low = std.text.ascii_lower_str(name)
+    if low.contains("transfer") || low.contains("credit card payment") || low.contains("card payment") || low.contains("balance adjustment") {
+        return "transfer"
+    }
+    if low.contains("paycheck") || low.contains("salary") || low.contains("income") || low.contains("dividend") || low.contains("interest") || low.contains("bonus") || low.contains("refund") {
+        return "income"
+    }
+    if amount_cents > 0 { "income" } else { "expense" }
+}
+
+priv fn infer_category_group(kind: str) -> str {
+    if kind == "income" { "Income" }
+    else if kind == "transfer" { "Transfers" }
+    else { "Imported" }
+}
+
+priv fn ensure_monarch_institution(mut db: bsqlite.Database, now_s: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let q_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("manual"),
+        bsqlite.OwnedVal.text("monarch_import"),
+    ]
+    let existing = db.query_params(
+        "SELECT id FROM institutions WHERE provider = ? AND external_id = ? LIMIT 1",
+        q_params.view_of(),
+    )?
+    if !existing.is_empty() { return cell_i64(existing, 0, 0)? }
+
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text("manual"),
+        bsqlite.OwnedVal.text("monarch_import"),
+        bsqlite.OwnedVal.text("Monarch Import"),
+        bsqlite.OwnedVal.Int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO institutions (provider, external_id, name, status, created_at) VALUES (?, ?, ?, 'healthy', ?)",
+        ins_params.view_of(),
+    )?
+    db.last_insert_rowid()
+}
+
+priv fn ensure_account(mut db: bsqlite.Database, inst_id: i64, name: str, now_s: i64, mut created: i64) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let trimmed = name.trim()
+    let acct_name = if trimmed.is_empty() { "Unassigned Account" } else { trimmed }
+    let existing = db.query_params(
+        "SELECT id FROM accounts WHERE name = ? OR display_name = ? LIMIT 1",
+        [bsqlite.OwnedVal.text(acct_name), bsqlite.OwnedVal.text(acct_name)],
+    )?
+    if !existing.is_empty() { return cell_i64(existing, 0, 0)? }
+
+    let ext_id = "monarch:${std.text.ascii_lower_str(acct_name)}"
+    let acct_type = infer_account_type(acct_name)
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(inst_id),
+        bsqlite.OwnedVal.text(ext_id),
+        bsqlite.OwnedVal.text(acct_name),
+        bsqlite.OwnedVal.text(acct_name),
+        bsqlite.OwnedVal.text(acct_type),
+        bsqlite.OwnedVal.Int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO accounts (institution_id, external_id, name, display_name, type, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        ins_params.view_of(),
+    )?
+    created = created + 1
+    db.last_insert_rowid()
+}
+
+priv fn ensure_category(mut db: bsqlite.Database, raw_name: str, amount_cents: i64, mut created: i64) -> Option<i64>
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name = raw_name.trim()
+    if name.is_empty() { return .None }
+    let existing = db.query_params(
+        "SELECT id FROM categories WHERE LOWER(name) = LOWER(?) LIMIT 1",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    if !existing.is_empty() { return .Some(cell_i64(existing, 0, 0)?) }
+
+    let kind = infer_category_kind(name, amount_cents)
+    let group_name = infer_category_group(kind)
+    let ins_params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.text(group_name),
+        bsqlite.OwnedVal.text(name),
+        bsqlite.OwnedVal.text(kind),
+    ]
+    let _ = db.exec_params(
+        "INSERT INTO categories (group_name, name, kind) VALUES (?, ?, ?)",
+        ins_params.view_of(),
+    )?
+    created = created + 1
+    .Some(db.last_insert_rowid())
+}
+
+priv fn ensure_tag(mut db: bsqlite.Database, raw_name: str) -> Option<i64> needs { std.sys.Fs } fails { bsqlite.Error } {
+    let name = raw_name.trim()
+    if name.is_empty() { return .None }
+    let existing = db.query_params(
+        "SELECT id FROM tags WHERE name = ? LIMIT 1",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    if !existing.is_empty() { return .Some(cell_i64(existing, 0, 0)?) }
+
+    let _ = db.exec_params(
+        "INSERT INTO tags (name) VALUES (?)",
+        [bsqlite.OwnedVal.text(name)],
+    )?
+    .Some(db.last_insert_rowid())
+}
+
+priv fn normalize_key_part(s: str) -> str {
+    let low = std.text.ascii_lower_str(s.trim())
+    let out = std.bytes.Bytes.with_capacity(low.len())
+    let prev_space = false
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        let is_sp = b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8
+        if is_sp {
+            if !prev_space && !out.is_empty() {
+                out.push_byte(32u8)
+                prev_space = true
+            }
+        } else {
+            out.push_byte(b)
+            prev_space = false
+        }
+    }
+    (try out.to_str()).ok() ?? low
+}
+
+/// Imports a Monarch Money transactions CSV into SQLite.
+/// Expected columns (any order, case-insensitive):
+///   Date, Merchant, Category, Account, Original Statement, Notes, Amount, Tags
+/// Re-importing the same CSV is idempotent while preserving genuine same-day duplicates.
+pub fn import_monarch_transactions(mut db: bsqlite.Database, data: [u8], now_s: i64) -> ImportReport
+    needs { std.sys.Fs } fails { bsqlite.Error, csv.Error, std.Malformed } {
+    let opts = csv.Options.rfc4180()
+    let start = csv.bom_len(data)
+    let cur = csv.Cursor.new(start, 1)
+    let rec = csv.OwnedRecord.new()
+
+    let .Some(_) = cur.next_record(data, opts, mut rec)? else {
+        return ImportReport {}
+    }
+
+    let col_date: Option<u64> = .None
+    let col_merchant: Option<u64> = .None
+    let col_category: Option<u64> = .None
+    let col_account: Option<u64> = .None
+    let col_orig: Option<u64> = .None
+    let col_notes: Option<u64> = .None
+    let col_amount: Option<u64> = .None
+    let col_tags: Option<u64> = .None
+
+    for i in 0..rec.len() {
+        let h = std.text.ascii_lower_str(std.text.from_utf8_slice(rec.field(i))?.trim())
+        if h == "date" { col_date = .Some(i) }
+        else if h == "merchant" { col_merchant = .Some(i) }
+        else if h == "category" { col_category = .Some(i) }
+        else if h == "account" { col_account = .Some(i) }
+        else if h == "original statement" || h == "original description" { col_orig = .Some(i) }
+        else if h == "notes" { col_notes = .Some(i) }
+        else if h == "amount" { col_amount = .Some(i) }
+        else if h == "tags" { col_tags = .Some(i) }
+    }
+
+    if col_date.is_none() || col_amount.is_none() {
+        fail std.Malformed { at: 0 }
+    }
+
+    let report = ImportReport {}
+    let inst_id = ensure_monarch_institution(mut db, now_s)?
+    let seen = Map.new<str, i64>()
+
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+
+    while cur.next_record(data, opts, mut rec)? is .Some(_) {
+        if rec.len() == 0 { continue }
+        let raw_date = rec_field_str(rec, col_date)?.trim()
+        let raw_amount = rec_field_str(rec, col_amount)?.trim()
+        if raw_date.is_empty() && raw_amount.is_empty() { continue }
+
+        report.rows_read = report.rows_read + 1
+        let date = normalize_date(raw_date)?
+        let amount_cents = parse_cents(raw_amount)?
+        let merchant_raw = rec_field_str(rec, col_merchant)?.trim()
+        let orig_raw = rec_field_str(rec, col_orig)?.trim()
+        let merchant = if !merchant_raw.is_empty() { merchant_raw } else if !orig_raw.is_empty() { orig_raw.clone() } else { "Unknown" }
+        let raw_desc = if !orig_raw.is_empty() { orig_raw } else { merchant.clone() }
+        let acct_name = rec_field_str(rec, col_account)?.trim()
+        let cat_name = rec_field_str(rec, col_category)?.trim()
+        let notes = rec_field_str(rec, col_notes)?.trim()
+        let tags_raw = rec_field_str(rec, col_tags)?.trim()
+
+        let acct_id = ensure_account(mut db, inst_id, acct_name, now_s, mut report.accounts_created)?
+        let cat_id = ensure_category(mut db, cat_name, amount_cents, mut report.categories_created)?
+
+        // Occurrence counter distinguishes genuine duplicate purchases on the same day
+        // while keeping re-imports of the same CSV strictly idempotent.
+        let base_key = "${acct_id}|${date}|${amount_cents}|${normalize_key_part(merchant)}|${normalize_key_part(raw_desc)}"
+        let occ = (seen.lookup(base_key) ?? 0) + 1
+        seen.insert(base_key.clone(), occ)
+        let ext_id = "monarch:${occ}:${base_key}"
+
+        let cat_val = match cat_id {
+            .Some(cid) => bsqlite.OwnedVal.Int(cid)
+            .None => bsqlite.OwnedVal.Null
+        }
+        let cat_locked: i64 = if cat_id.is_some() { 1 } else { 0 }
+
+        let params: Vec<bsqlite.OwnedVal> = [
+            bsqlite.OwnedVal.Int(acct_id),
+            bsqlite.OwnedVal.text(ext_id),
+            bsqlite.OwnedVal.text(date),
+            bsqlite.OwnedVal.text(date),
+            bsqlite.OwnedVal.Int(amount_cents),
+            bsqlite.OwnedVal.text(merchant),
+            bsqlite.OwnedVal.text(raw_desc),
+            cat_val,
+            bsqlite.OwnedVal.Int(cat_locked),
+            bsqlite.OwnedVal.text(notes),
+            bsqlite.OwnedVal.Int(now_s),
+            bsqlite.OwnedVal.Int(now_s),
+        ]
+        let changed = db.exec_params(
+            r#"
+            INSERT OR IGNORE INTO transactions (
+                account_id, external_id, date, posted_date, amount_cents,
+                merchant_name, raw_description, category_id, category_locked,
+                notes, is_pending, is_hidden, needs_review, import_source,
+                created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'monarch_csv', ?, ?)
+            "#,
+            params.view_of(),
+        )?
+
+        if changed > 0 {
+            report.rows_added = report.rows_added + 1
+            let tx_id = db.last_insert_rowid()
+            if !tags_raw.is_empty() {
+                for part in tags_raw.split(",") {
+                    if ensure_tag(mut db, part)? is .Some(tag_id) {
+                        let _ = db.exec_params(
+                            "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) VALUES (?, ?)",
+                            [bsqlite.OwnedVal.Int(tx_id), bsqlite.OwnedVal.Int(tag_id)],
+                        )?
+                    }
+                }
+            }
+        } else {
+            report.rows_skipped = report.rows_skipped + 1
+        }
+    }
+
+    let _ = db.exec("COMMIT")?
+    report
+}
+
+/// Imports a Monarch Money balance history CSV into `balance_snapshots` and updates
+/// each touched account's `current_balance_cents` from its newest snapshot date.
+/// Supports both combined (`Date,Amount,Account`) and per-account (`Date,Balance`) CSVs.
+pub fn import_monarch_balances(
+    mut db: bsqlite.Database,
+    data: [u8],
+    default_account: str,
+    negate: bool,
+    now_s: i64,
+) -> ImportReport needs { std.sys.Fs } fails { bsqlite.Error, csv.Error, std.Malformed } {
+    let opts = csv.Options.rfc4180()
+    let start = csv.bom_len(data)
+    let cur = csv.Cursor.new(start, 1)
+    let rec = csv.OwnedRecord.new()
+
+    let .Some(_) = cur.next_record(data, opts, mut rec)? else {
+        return ImportReport {}
+    }
+
+    let col_date: Option<u64> = .None
+    let col_balance: Option<u64> = .None
+    let col_account: Option<u64> = .None
+
+    for i in 0..rec.len() {
+        let h = std.text.ascii_lower_str(std.text.from_utf8_slice(rec.field(i))?.trim())
+        if h == "date" { col_date = .Some(i) }
+        else if h == "amount" || h == "balance" { col_balance = .Some(i) }
+        else if h == "account" { col_account = .Some(i) }
+    }
+
+    if col_date.is_none() || col_balance.is_none() {
+        fail std.Malformed { at: 0 }
+    }
+    if col_account.is_none() && default_account.trim().is_empty() {
+        fail std.Malformed { at: 0 }
+    }
+
+    let report = ImportReport {}
+    let inst_id = ensure_monarch_institution(mut db, now_s)?
+    let touched = Set.new<i64>()
+
+    let _ = db.exec("BEGIN IMMEDIATE")?
+    errdefer { let _ = try db.exec("ROLLBACK") }
+
+    while cur.next_record(data, opts, mut rec)? is .Some(_) {
+        if rec.len() == 0 { continue }
+        let raw_date = rec_field_str(rec, col_date)?.trim()
+        let raw_bal = rec_field_str(rec, col_balance)?.trim()
+        if raw_date.is_empty() && raw_bal.is_empty() { continue }
+
+        report.rows_read = report.rows_read + 1
+        let date = normalize_date(raw_date)?
+        let parsed = parse_cents(raw_bal)?
+        let bal_cents = if negate { -parsed } else { parsed }
+        let row_acct = rec_field_str(rec, col_account)?.trim()
+        let acct_name = if !row_acct.is_empty() { row_acct } else { default_account.trim() }
+        let acct_id = ensure_account(mut db, inst_id, acct_name, now_s, mut report.accounts_created)?
+        let _ = touched.insert(acct_id)
+
+        let changed = db.exec_params(
+            r#"
+            INSERT INTO balance_snapshots (account_id, date, balance_cents, source)
+            VALUES (?, ?, ?, 'monarch_import')
+            ON CONFLICT(account_id, date) DO UPDATE SET
+                balance_cents = excluded.balance_cents,
+                source = excluded.source
+            "#,
+            [
+                bsqlite.OwnedVal.Int(acct_id),
+                bsqlite.OwnedVal.text(date),
+                bsqlite.OwnedVal.Int(bal_cents),
+            ],
+        )?
+        if changed > 0 {
+            report.rows_added = report.rows_added + 1
+        } else {
+            report.rows_skipped = report.rows_skipped + 1
+        }
+    }
+
+    // Refresh current_balance_cents on every account touched by this import from its newest snapshot.
+    for aid in touched.items_view() {
+        let latest = db.query_params(
+            "SELECT balance_cents FROM balance_snapshots WHERE account_id = ? ORDER BY date DESC LIMIT 1",
+            [bsqlite.OwnedVal.Int(aid)],
+        )?
+        if !latest.is_empty() {
+            let latest_bal = cell_i64(latest, 0, 0)?
+            let _ = db.exec_params(
+                "UPDATE accounts SET current_balance_cents = ?, balance_updated_at = ? WHERE id = ?",
+                [
+                    bsqlite.OwnedVal.Int(latest_bal),
+                    bsqlite.OwnedVal.Int(now_s),
+                    bsqlite.OwnedVal.Int(aid),
+                ],
+            )?
+        }
+    }
+
+    let _ = db.exec("COMMIT")?
+    report
+}

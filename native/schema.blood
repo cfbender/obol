@@ -1,0 +1,230 @@
+namespace obol
+
+pub const SCHEMA_VERSION: i64 = 1
+
+priv const MIGRATION_V1: str = r#"
+CREATE TABLE IF NOT EXISTS schema_migrations (
+    version     INTEGER PRIMARY KEY,
+    applied_at  INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS institutions (
+    id              INTEGER PRIMARY KEY,
+    provider        TEXT NOT NULL CHECK (provider IN ('simplefin', 'snaptrade', 'plaid', 'manual')),
+    external_id     TEXT,
+    name            TEXT NOT NULL,
+    domain          TEXT,
+    status          TEXT NOT NULL DEFAULT 'healthy'
+                    CHECK (status IN ('healthy', 'needs_reauth', 'error', 'disabled')),
+    last_synced_at  INTEGER,
+    last_error      TEXT,
+    created_at      INTEGER NOT NULL,
+    UNIQUE (provider, external_id)
+);
+
+CREATE TABLE IF NOT EXISTS accounts (
+    id                       INTEGER PRIMARY KEY,
+    institution_id           INTEGER REFERENCES institutions(id) ON DELETE SET NULL,
+    external_id              TEXT,
+    name                     TEXT NOT NULL,
+    display_name             TEXT,
+    mask                     TEXT,
+    type                     TEXT NOT NULL CHECK (type IN (
+                                 'checking', 'savings', 'credit', 'investment',
+                                 'retirement', 'hsa', 'loan', 'other'
+                             )),
+    subtype                  TEXT,
+    currency                 TEXT NOT NULL DEFAULT 'USD',
+    current_balance_cents    INTEGER NOT NULL DEFAULT 0,
+    available_balance_cents  INTEGER,
+    balance_updated_at       INTEGER,
+    include_in_net_worth     INTEGER NOT NULL DEFAULT 1 CHECK (include_in_net_worth IN (0, 1)),
+    is_hidden                INTEGER NOT NULL DEFAULT 0 CHECK (is_hidden IN (0, 1)),
+    is_closed                INTEGER NOT NULL DEFAULT 0 CHECK (is_closed IN (0, 1)),
+    created_at               INTEGER NOT NULL,
+    UNIQUE (institution_id, external_id)
+);
+
+CREATE TABLE IF NOT EXISTS balance_snapshots (
+    id             INTEGER PRIMARY KEY,
+    account_id     INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    date           TEXT NOT NULL,
+    balance_cents  INTEGER NOT NULL,
+    source         TEXT NOT NULL CHECK (source IN ('sync', 'monarch_import', 'manual')),
+    UNIQUE (account_id, date)
+);
+
+CREATE TABLE IF NOT EXISTS categories (
+    id                INTEGER PRIMARY KEY,
+    group_name        TEXT NOT NULL,
+    name              TEXT NOT NULL,
+    kind              TEXT NOT NULL CHECK (kind IN ('income', 'expense', 'transfer')),
+    icon              TEXT,
+    color             TEXT,
+    sort_order        INTEGER NOT NULL DEFAULT 0,
+    rollover_enabled  INTEGER NOT NULL DEFAULT 0 CHECK (rollover_enabled IN (0, 1)),
+    is_hidden         INTEGER NOT NULL DEFAULT 0 CHECK (is_hidden IN (0, 1)),
+    UNIQUE (group_name, name)
+);
+
+CREATE TABLE IF NOT EXISTS transactions (
+    id                INTEGER PRIMARY KEY,
+    account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    external_id       TEXT,
+    date              TEXT NOT NULL,
+    posted_date       TEXT,
+    authorized_date   TEXT,
+    amount_cents      INTEGER NOT NULL,
+    merchant_name     TEXT NOT NULL,
+    raw_description   TEXT NOT NULL,
+    category_id       INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    category_locked   INTEGER NOT NULL DEFAULT 0 CHECK (category_locked IN (0, 1)),
+    notes             TEXT NOT NULL DEFAULT '',
+    is_pending        INTEGER NOT NULL DEFAULT 0 CHECK (is_pending IN (0, 1)),
+    is_hidden         INTEGER NOT NULL DEFAULT 0 CHECK (is_hidden IN (0, 1)),
+    needs_review      INTEGER NOT NULL DEFAULT 1 CHECK (needs_review IN (0, 1)),
+    transfer_pair_id  INTEGER REFERENCES transactions(id) ON DELETE SET NULL,
+    import_source     TEXT NOT NULL CHECK (import_source IN (
+                          'simplefin', 'snaptrade', 'monarch_csv', 'paypal_csv', 'manual'
+                      )),
+    created_at        INTEGER NOT NULL,
+    updated_at        INTEGER NOT NULL
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_transactions_external
+    ON transactions(account_id, external_id)
+    WHERE external_id IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS transaction_splits (
+    id              INTEGER PRIMARY KEY,
+    transaction_id  INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    category_id     INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    amount_cents    INTEGER NOT NULL,
+    notes           TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS tags (
+    id     INTEGER PRIMARY KEY,
+    name   TEXT NOT NULL UNIQUE,
+    color  TEXT
+);
+
+CREATE TABLE IF NOT EXISTS transaction_tags (
+    transaction_id  INTEGER NOT NULL REFERENCES transactions(id) ON DELETE CASCADE,
+    tag_id          INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+    PRIMARY KEY (transaction_id, tag_id)
+);
+
+CREATE TABLE IF NOT EXISTS rules (
+    id                       INTEGER PRIMARY KEY,
+    priority                 INTEGER NOT NULL DEFAULT 100,
+    enabled                  INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+    match_merchant_contains  TEXT,
+    match_account_id         INTEGER REFERENCES accounts(id) ON DELETE CASCADE,
+    match_min_cents          INTEGER,
+    match_max_cents          INTEGER,
+    set_merchant_name        TEXT,
+    set_category_id          INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    set_hidden               INTEGER CHECK (set_hidden IN (0, 1)),
+    add_tag_id               INTEGER REFERENCES tags(id) ON DELETE SET NULL,
+    stop_on_match            INTEGER NOT NULL DEFAULT 1 CHECK (stop_on_match IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS budgets (
+    id              INTEGER PRIMARY KEY,
+    month           TEXT NOT NULL,
+    category_id     INTEGER NOT NULL REFERENCES categories(id) ON DELETE CASCADE,
+    planned_cents   INTEGER NOT NULL,
+    rollover_cents  INTEGER NOT NULL DEFAULT 0,
+    UNIQUE (month, category_id)
+);
+
+CREATE TABLE IF NOT EXISTS recurring_items (
+    id                INTEGER PRIMARY KEY,
+    name              TEXT NOT NULL,
+    merchant_pattern  TEXT NOT NULL,
+    account_id        INTEGER REFERENCES accounts(id) ON DELETE SET NULL,
+    category_id       INTEGER REFERENCES categories(id) ON DELETE SET NULL,
+    expected_cents    INTEGER NOT NULL,
+    cadence           TEXT NOT NULL CHECK (cadence IN ('weekly', 'biweekly', 'monthly', 'yearly')),
+    next_due_date     TEXT NOT NULL,
+    is_active         INTEGER NOT NULL DEFAULT 1 CHECK (is_active IN (0, 1))
+);
+
+CREATE TABLE IF NOT EXISTS holdings (
+    id                INTEGER PRIMARY KEY,
+    account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    symbol            TEXT NOT NULL,
+    name              TEXT NOT NULL,
+    asset_class       TEXT,
+    quantity_micros   INTEGER NOT NULL,
+    price_cents       INTEGER NOT NULL,
+    value_cents       INTEGER NOT NULL,
+    cost_basis_cents  INTEGER,
+    updated_at        INTEGER NOT NULL,
+    UNIQUE (account_id, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS holding_snapshots (
+    id                INTEGER PRIMARY KEY,
+    account_id        INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+    date              TEXT NOT NULL,
+    symbol            TEXT NOT NULL,
+    quantity_micros   INTEGER NOT NULL,
+    value_cents       INTEGER NOT NULL,
+    UNIQUE (account_id, date, symbol)
+);
+
+CREATE TABLE IF NOT EXISTS sync_runs (
+    id              INTEGER PRIMARY KEY,
+    institution_id  INTEGER REFERENCES institutions(id) ON DELETE SET NULL,
+    provider        TEXT NOT NULL,
+    started_at      INTEGER NOT NULL,
+    finished_at     INTEGER,
+    status          TEXT NOT NULL CHECK (status IN ('running', 'ok', 'partial', 'error')),
+    accounts_seen   INTEGER NOT NULL DEFAULT 0,
+    tx_added        INTEGER NOT NULL DEFAULT 0,
+    tx_updated      INTEGER NOT NULL DEFAULT 0,
+    error_message   TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_transactions_date ON transactions(date DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_account_date ON transactions(account_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_category_date ON transactions(category_id, date DESC);
+CREATE INDEX IF NOT EXISTS idx_transactions_pending ON transactions(account_id, is_pending) WHERE is_pending = 1;
+CREATE INDEX IF NOT EXISTS idx_transactions_review ON transactions(needs_review, date DESC) WHERE needs_review = 1;
+CREATE INDEX IF NOT EXISTS idx_balance_snapshots_date ON balance_snapshots(date DESC);
+CREATE INDEX IF NOT EXISTS idx_splits_tx ON transaction_splits(transaction_id);
+"#
+
+pub fn configure_db(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    db.set_busy_timeout(std.time.Duration { ns: 5000000000 })
+    let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?
+}
+
+pub fn migrate(mut db: bsqlite.Database, now_s: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
+    configure_db(mut db)?
+    let _ = db.exec(MIGRATION_V1)?
+    let params: Vec<bsqlite.OwnedVal> = [
+        bsqlite.OwnedVal.Int(SCHEMA_VERSION),
+        bsqlite.OwnedVal.Int(now_s),
+    ]
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?, ?)",
+        params.view_of(),
+    )?
+}
+
+pub fn open_db(path: str, now_s: i64) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer db.close()
+    migrate(mut db, now_s)?
+    move db
+}
+
+priv fn open_memory_db(now_s: i64) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_memory_rw()?
+    errdefer db.close()
+    migrate(mut db, now_s)?
+    move db
+}

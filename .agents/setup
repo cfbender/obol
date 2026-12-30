@@ -1,0 +1,24 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BLOOD_VERSION="0.0.28"
+BLOOD_SHA256="6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
+
+if ! command -v clang >/dev/null 2>&1 || ! command -v ld.lld >/dev/null 2>&1; then
+  sudo apt-get update -qq
+  sudo apt-get install -y --no-install-recommends clang lld libssl-dev
+fi
+
+if ! command -v blood >/dev/null 2>&1 || ! blood --version | grep -q "blood ${BLOOD_VERSION}"; then
+  curl -fsSL --retry 3 -o /tmp/blood.tgz \
+    "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+  echo "${BLOOD_SHA256}  /tmp/blood.tgz" | sha256sum -c -
+  sudo rm -rf /opt/blood
+  sudo mkdir -p /opt/blood
+  sudo tar -C /opt/blood -xzf /tmp/blood.tgz
+  rm -f /tmp/blood.tgz
+  sudo ln -sf /opt/blood/blood /usr/local/bin/blood
+fi
+
+blood --version
+blood pkg fetch

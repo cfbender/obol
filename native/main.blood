@@ -1,0 +1,206 @@
+namespace obol
+
+priv fn usage() -> str {
+    r#"obol — self-hosted personal finance in Blood
+
+Usage:
+  obol init <db>
+  obol import-monarch-tx <db> <transactions.csv>
+  obol import-monarch-balances <db> <balances.csv> [--account NAME] [--negate]
+  obol summary <db>
+  obol serve <db> [--host 127.0.0.1] [--port 8080] [--public-origin URL]
+"#
+}
+
+priv fn now_unix_s() -> i64 needs { std.sys.Clock } {
+    std.sys.Clock.wall().ns / 1000000000
+}
+
+priv fn cmd_init(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let res = try open_db(db_path, now_unix_s())
+    match move res {
+        .Ok(db) => {
+            db.close()
+            std.sys.Stdio.write_out("Initialized database $db_path (schema v${SCHEMA_VERSION})\n")?
+            0
+        }
+        .Err(_) => {
+            std.sys.Stdio.eprintln("Failed to initialize database: $db_path")
+            1
+        }
+    }
+}
+
+priv fn cmd_import_tx(db_path: str, csv_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let raw_res = try std.sys.Fs.read(csv_path)
+    let .Ok(raw) = move raw_res else {
+        std.sys.Stdio.eprintln("Could not read CSV file: $csv_path")
+        return 1
+    }
+    let now_s = now_unix_s()
+    let db_res = try open_db(db_path, now_s)
+    let .Ok(db) = move db_res else {
+        std.sys.Stdio.eprintln("Failed to open database: $db_path")
+        return 1
+    }
+    defer db.close()
+
+    let imp: Option<ImportReport> = try import_monarch_transactions(mut db, raw.view_of(), now_s)
+    match imp {
+        .Some(rep) => {
+            std.sys.Stdio.write_out(
+                "Imported Monarch transactions: read=${rep.rows_read} added=${rep.rows_added} skipped=${rep.rows_skipped} accounts_created=${rep.accounts_created} categories_created=${rep.categories_created}\n",
+            )?
+            0
+        }
+        .None => {
+            std.sys.Stdio.eprintln("Failed to import Monarch transactions from $csv_path")
+            1
+        }
+    }
+}
+
+priv fn cmd_import_balances(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 3 {
+        std.sys.Stdio.eprintln("Usage: obol import-monarch-balances <db> <balances.csv> [--account NAME] [--negate]")
+        return 2
+    }
+    let db_path = args[1]
+    let csv_path = args[2]
+    let default_account = ""
+    let negate = false
+    let i = 3u64
+    while i < args.len() {
+        if args[i] == "--account" && i + 1 < args.len() {
+            default_account = args[i + 1].clone()
+            i = i + 2
+        } else if args[i] == "--negate" {
+            negate = true
+            i = i + 1
+        } else {
+            std.sys.Stdio.eprintln("Unknown flag: ${args[i]}")
+            return 2
+        }
+    }
+
+    let raw_res = try std.sys.Fs.read(csv_path)
+    let .Ok(raw) = move raw_res else {
+        std.sys.Stdio.eprintln("Could not read CSV file: $csv_path")
+        return 1
+    }
+    let now_s = now_unix_s()
+    let db_res = try open_db(db_path, now_s)
+    let .Ok(db) = move db_res else {
+        std.sys.Stdio.eprintln("Failed to open database: $db_path")
+        return 1
+    }
+    defer db.close()
+
+    let imp: Option<ImportReport> = try import_monarch_balances(mut db, raw.view_of(), default_account, negate, now_s)
+    match imp {
+        .Some(rep) => {
+            std.sys.Stdio.write_out(
+                "Imported Monarch balances: read=${rep.rows_read} upserted=${rep.rows_added} accounts_created=${rep.accounts_created}\n",
+            )?
+            0
+        }
+        .None => {
+            std.sys.Stdio.eprintln("Failed to import Monarch balances from $csv_path")
+            1
+        }
+    }
+}
+
+priv fn cmd_summary(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
+    let db_res = try open_db(db_path, now_unix_s())
+    let .Ok(db) = move db_res else {
+        std.sys.Stdio.eprintln("Failed to open database: $db_path")
+        return 1
+    }
+    defer db.close()
+
+    let acc_res: Option<AccountsResponse> = try list_accounts(mut db)
+    let .Some(acc) = move acc_res else {
+        std.sys.Stdio.eprintln("Failed to query accounts")
+        return 1
+    }
+    let tx_res: Option<TransactionsResponse> = try list_transactions(mut db, TxFilter { limit: 1, offset: 0 })
+    let tx_total = match tx_res {
+        .Some(t) => t.total
+        .None => 0
+    }
+    let assets_str = format_cents(acc.total_assets_cents)
+    let liab_str = format_cents(acc.total_liabilities_cents)
+    let nw_str = format_cents(acc.net_worth_cents)
+    std.sys.Stdio.write_out(
+        "Accounts: ${acc.accounts.len()} | Transactions: $tx_total | Assets: $$$assets_str | Liabilities: $$$liab_str | Net Worth: $$$nw_str\n",
+    )?
+    for a in acc.accounts {
+        let bal_str = format_cents(a.current_balance_cents)
+        std.sys.Stdio.write_out(
+            "  - ${a.display_name} [${a.account_type}]: $$$bal_str (${a.transaction_count} tx, ${a.snapshot_count} snapshots)\n",
+        )?
+    }
+    0
+}
+
+priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: obol serve <db> [--host 127.0.0.1] [--port 8080] [--public-origin URL]")
+        return 2
+    }
+    let db_path = args[1]
+    let host = "127.0.0.1"
+    let port = 8080u16
+    let public_origin = std.sys.Env.var("OBOL_PUBLIC_URL") ?? ""
+    let i = 2u64
+    while i < args.len() {
+        if args[i] == "--host" && i + 1 < args.len() {
+            host = args[i + 1].clone()
+            i = i + 2
+        } else if args[i] == "--port" && i + 1 < args.len() {
+            let parsed = (try std.num.parse_u64(args[i + 1])).ok() ?? 0u64
+            if parsed == 0u64 || parsed > 65535u64 {
+                std.sys.Stdio.eprintln("Invalid port: ${args[i + 1]}")
+                return 2
+            }
+            port = parsed.to_u16()
+            i = i + 2
+        } else if args[i] == "--public-origin" && i + 1 < args.len() {
+            public_origin = args[i + 1].clone()
+            i = i + 2
+        } else {
+            std.sys.Stdio.eprintln("Unknown flag: ${args[i]}")
+            return 2
+        }
+    }
+    run_server(db_path, host, port, public_origin)?
+}
+
+pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
+    let args = std.os.args()
+    if args.is_empty() || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+        std.sys.Stdio.write_out(usage())?
+        return 0
+    }
+    if args[0] == "init" {
+        if args.len() != 2 { std.sys.Stdio.eprintln("Usage: obol init <db>"); return 2 }
+        return cmd_init(args[1])?
+    }
+    if args[0] == "import-monarch-tx" {
+        if args.len() != 3 { std.sys.Stdio.eprintln("Usage: obol import-monarch-tx <db> <transactions.csv>"); return 2 }
+        return cmd_import_tx(args[1], args[2])?
+    }
+    if args[0] == "import-monarch-balances" {
+        return cmd_import_balances(args)?
+    }
+    if args[0] == "summary" {
+        if args.len() != 2 { std.sys.Stdio.eprintln("Usage: obol summary <db>"); return 2 }
+        return cmd_summary(args[1])?
+    }
+    if args[0] == "serve" {
+        return cmd_serve(args)?
+    }
+    std.sys.Stdio.eprintln("Unknown command: ${args[0]}\n${usage()}")
+    2
+}

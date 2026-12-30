@@ -1,0 +1,405 @@
+namespace obol
+
+@derive(std.Json)
+pub struct AccountSummary {
+    pub id: i64,
+    pub institution_name: str,
+    pub name: str,
+    pub display_name: str,
+    pub mask: str,
+    pub account_type: str,
+    pub currency: str,
+    pub current_balance_cents: i64,
+    pub include_in_net_worth: bool,
+    pub is_hidden: bool,
+    pub is_closed: bool,
+    pub transaction_count: i64,
+    pub snapshot_count: i64,
+}
+
+@derive(std.Json)
+pub struct AccountsResponse {
+    pub accounts: Vec<AccountSummary>,
+    pub total_assets_cents: i64,
+    pub total_liabilities_cents: i64,
+    pub net_worth_cents: i64,
+}
+
+@derive(std.Json)
+pub struct CategorySummary {
+    pub id: i64,
+    pub group_name: str,
+    pub name: str,
+    pub kind: str,
+    pub rollover_enabled: bool,
+    pub is_hidden: bool,
+}
+
+@derive(std.Json)
+pub struct CategoriesResponse {
+    pub categories: Vec<CategorySummary>,
+}
+
+@derive(std.Json)
+pub struct TransactionView {
+    pub id: i64,
+    pub account_id: i64,
+    pub account_name: str,
+    pub date: str,
+    pub amount_cents: i64,
+    pub merchant_name: str,
+    pub raw_description: str,
+    pub category_id: i64,
+    pub category_name: str,
+    pub category_group: str,
+    pub category_kind: str,
+    pub notes: str,
+    pub is_pending: bool,
+    pub is_hidden: bool,
+    pub needs_review: bool,
+    pub import_source: str,
+    pub tags: Vec<str>,
+}
+
+@derive(std.Json)
+pub struct TransactionsResponse {
+    pub transactions: Vec<TransactionView>,
+    pub total: i64,
+    pub limit: i64,
+    pub offset: i64,
+}
+
+pub struct TxFilter {
+    pub account_id: Option<i64> = .None,
+    pub category_id: Option<i64> = .None,
+    pub from_date: str = "",
+    pub to_date: str = "",
+    pub search: str = "",
+    pub needs_review: Option<bool> = .None,
+    pub include_hidden: bool = false,
+    pub limit: i64 = 100,
+    pub offset: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct NetWorthPoint {
+    pub date: str,
+    pub assets_cents: i64,
+    pub liabilities_cents: i64,
+    pub net_worth_cents: i64,
+}
+
+@derive(std.Json)
+pub struct NetWorthResponse {
+    pub points: Vec<NetWorthPoint>,
+    pub latest_net_worth_cents: i64,
+}
+
+@derive(std.Json)
+pub struct MonthlyCashflowPoint {
+    pub month: str,
+    pub income_cents: i64,
+    pub expense_cents: i64,
+    pub net_cents: i64,
+}
+
+@derive(std.Json)
+pub struct CashflowResponse {
+    pub months: Vec<MonthlyCashflowPoint>,
+}
+
+pub fn cell_i64(rows: bsqlite.RowSet, row: u64, col: u64) -> i64 fails { bsqlite.Error } {
+    let .Some(v) = rows.cell(row, col) else { fail bsqlite.Error.Corrupt }
+    match v {
+        .Int(n) => n
+        .Null => 0
+        _ => fail bsqlite.Error.Corrupt
+    }
+}
+
+pub fn cell_str(rows: bsqlite.RowSet, row: u64, col: u64) -> str fails { bsqlite.Error, std.Malformed } {
+    let .Some(v) = rows.cell(row, col) else { fail bsqlite.Error.Corrupt }
+    match v {
+        .Text(raw) => std.text.from_utf8_slice(raw.view_of())?
+        .Null => ""
+        _ => fail bsqlite.Error.Corrupt
+    }
+}
+
+pub fn list_accounts(mut db: bsqlite.Database) -> AccountsResponse needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let sql = r#"
+        SELECT
+            a.id,
+            COALESCE(i.name, ''),
+            a.name,
+            COALESCE(a.display_name, a.name),
+            COALESCE(a.mask, ''),
+            a.type,
+            a.currency,
+            a.current_balance_cents,
+            a.include_in_net_worth,
+            a.is_hidden,
+            a.is_closed,
+            (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id),
+            (SELECT COUNT(*) FROM balance_snapshots bs WHERE bs.account_id = a.id)
+        FROM accounts a
+        LEFT JOIN institutions i ON i.id = a.institution_id
+        ORDER BY a.is_closed ASC, a.type ASC, a.name ASC
+    "#
+    let rows = db.query(sql)?
+    let accounts: Vec<AccountSummary> = []
+    let assets: i64 = 0
+    let liabilities: i64 = 0
+    for r in 0..rows.len() {
+        let bal = cell_i64(rows, r, 7)?
+        let include_nw = cell_i64(rows, r, 8)? != 0
+        let hidden = cell_i64(rows, r, 9)? != 0
+        if include_nw && !hidden {
+            if bal >= 0 { assets = assets + bal } else { liabilities = liabilities + bal }
+        }
+        accounts.push(AccountSummary {
+            id: cell_i64(rows, r, 0)?,
+            institution_name: cell_str(rows, r, 1)?,
+            name: cell_str(rows, r, 2)?,
+            display_name: cell_str(rows, r, 3)?,
+            mask: cell_str(rows, r, 4)?,
+            account_type: cell_str(rows, r, 5)?,
+            currency: cell_str(rows, r, 6)?,
+            current_balance_cents: bal,
+            include_in_net_worth: include_nw,
+            is_hidden: hidden,
+            is_closed: cell_i64(rows, r, 10)? != 0,
+            transaction_count: cell_i64(rows, r, 11)?,
+            snapshot_count: cell_i64(rows, r, 12)?,
+        })
+    }
+    AccountsResponse {
+        accounts: move accounts,
+        total_assets_cents: assets,
+        total_liabilities_cents: liabilities,
+        net_worth_cents: assets + liabilities,
+    }
+}
+
+pub fn list_categories(mut db: bsqlite.Database) -> CategoriesResponse needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let rows = db.query(
+        "SELECT id, group_name, name, kind, rollover_enabled, is_hidden FROM categories ORDER BY kind ASC, group_name ASC, sort_order ASC, name ASC",
+    )?
+    let out: Vec<CategorySummary> = []
+    for r in 0..rows.len() {
+        out.push(CategorySummary {
+            id: cell_i64(rows, r, 0)?,
+            group_name: cell_str(rows, r, 1)?,
+            name: cell_str(rows, r, 2)?,
+            kind: cell_str(rows, r, 3)?,
+            rollover_enabled: cell_i64(rows, r, 4)? != 0,
+            is_hidden: cell_i64(rows, r, 5)? != 0,
+        })
+    }
+    CategoriesResponse { categories: move out }
+}
+
+priv fn load_tags_for_tx(mut db: bsqlite.Database, tx_id: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let params: Vec<bsqlite.OwnedVal> = [bsqlite.OwnedVal.Int(tx_id)]
+    let rows = db.query_params(
+        "SELECT g.name FROM tags g JOIN transaction_tags tt ON tt.tag_id = g.id WHERE tt.transaction_id = ? ORDER BY g.name ASC",
+        params.view_of(),
+    )?
+    let tags: Vec<str> = []
+    for r in 0..rows.len() {
+        tags.push(cell_str(rows, r, 0)?)
+    }
+    move tags
+}
+
+pub fn list_transactions(mut db: bsqlite.Database, filter: TxFilter) -> TransactionsResponse needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let where_sql = "WHERE 1=1"
+    let params: Vec<bsqlite.OwnedVal> = []
+
+    if !filter.include_hidden {
+        where_sql.push(" AND t.is_hidden = 0")
+    }
+    if filter.account_id is .Some(aid) {
+        where_sql.push(" AND t.account_id = ?")
+        params.push(bsqlite.OwnedVal.Int(aid))
+    }
+    if filter.category_id is .Some(cid) {
+        where_sql.push(" AND t.category_id = ?")
+        params.push(bsqlite.OwnedVal.Int(cid))
+    }
+    if !filter.from_date.is_empty() {
+        where_sql.push(" AND t.date >= ?")
+        params.push(bsqlite.OwnedVal.text(filter.from_date))
+    }
+    if !filter.to_date.is_empty() {
+        where_sql.push(" AND t.date <= ?")
+        params.push(bsqlite.OwnedVal.text(filter.to_date))
+    }
+    if filter.needs_review is .Some(flag) {
+        where_sql.push(" AND t.needs_review = ?")
+        params.push(bsqlite.OwnedVal.Int(if flag { 1 } else { 0 }))
+    }
+    if !filter.search.is_empty() {
+        let needle = "%${std.text.ascii_lower_str(filter.search)}%"
+        where_sql.push(" AND (LOWER(t.merchant_name) LIKE ? OR LOWER(t.raw_description) LIKE ? OR LOWER(t.notes) LIKE ?)")
+        params.push(bsqlite.OwnedVal.text(needle))
+        params.push(bsqlite.OwnedVal.text(needle))
+        params.push(bsqlite.OwnedVal.text(needle))
+    }
+
+    let count_sql = "SELECT COUNT(*) FROM transactions t $where_sql"
+    let count_rows = db.query_params(count_sql, params.view_of())?
+    let total = if count_rows.is_empty() { 0 } else { cell_i64(count_rows, 0, 0)? }
+
+    let limit = std.num.clamp<i64>(filter.limit, 1, 1000)
+    let offset = std.num.max<i64>(0, filter.offset)
+
+    let page_params: Vec<bsqlite.OwnedVal> = []
+    for p in params { page_params.push(p.clone()) }
+    page_params.push(bsqlite.OwnedVal.Int(limit))
+    page_params.push(bsqlite.OwnedVal.Int(offset))
+
+    let query_sql = r#"
+        SELECT
+            t.id,
+            t.account_id,
+            COALESCE(a.display_name, a.name),
+            t.date,
+            t.amount_cents,
+            t.merchant_name,
+            t.raw_description,
+            COALESCE(t.category_id, 0),
+            COALESCE(c.name, ''),
+            COALESCE(c.group_name, ''),
+            COALESCE(c.kind, ''),
+            t.notes,
+            t.is_pending,
+            t.is_hidden,
+            t.needs_review,
+            t.import_source
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN categories c ON c.id = t.category_id
+        "#
+    query_sql.push(where_sql)
+    query_sql.push(" ORDER BY t.date DESC, t.id DESC LIMIT ? OFFSET ?")
+
+    let rows = db.query_params(query_sql, page_params.view_of())?
+    let txs: Vec<TransactionView> = []
+    for r in 0..rows.len() {
+        let tx_id = cell_i64(rows, r, 0)?
+        let tags = load_tags_for_tx(mut db, tx_id)?
+        txs.push(TransactionView {
+            id: tx_id,
+            account_id: cell_i64(rows, r, 1)?,
+            account_name: cell_str(rows, r, 2)?,
+            date: cell_str(rows, r, 3)?,
+            amount_cents: cell_i64(rows, r, 4)?,
+            merchant_name: cell_str(rows, r, 5)?,
+            raw_description: cell_str(rows, r, 6)?,
+            category_id: cell_i64(rows, r, 7)?,
+            category_name: cell_str(rows, r, 8)?,
+            category_group: cell_str(rows, r, 9)?,
+            category_kind: cell_str(rows, r, 10)?,
+            notes: cell_str(rows, r, 11)?,
+            is_pending: cell_i64(rows, r, 12)? != 0,
+            is_hidden: cell_i64(rows, r, 13)? != 0,
+            needs_review: cell_i64(rows, r, 14)? != 0,
+            import_source: cell_str(rows, r, 15)?,
+            tags: move tags,
+        })
+    }
+    TransactionsResponse {
+        transactions: move txs,
+        total,
+        limit,
+        offset,
+    }
+}
+
+/// Computes forward-filled daily net worth across all accounts included in net worth.
+/// Forward-filling avoids artificial one-day cliffs when one institution misses a snapshot.
+pub fn net_worth_series(mut db: bsqlite.Database, from_date: str, to_date: str) -> NetWorthResponse needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let sql = r#"
+        SELECT bs.date, bs.account_id, bs.balance_cents
+        FROM balance_snapshots bs
+        JOIN accounts a ON a.id = bs.account_id
+        WHERE a.include_in_net_worth = 1 AND a.is_hidden = 0
+        ORDER BY bs.date ASC, bs.account_id ASC
+    "#
+    let rows = db.query(sql)?
+    let latest_by_acct = Map.new<i64, i64>()
+    let points: Vec<NetWorthPoint> = []
+
+    let r = 0u64
+    let n = rows.len()
+    while r < n {
+        let cur_date = cell_str(rows, r, 0)?
+        while r < n {
+            let d = cell_str(rows, r, 0)?
+            if d != cur_date { break }
+            let acct_id = cell_i64(rows, r, 1)?
+            let bal = cell_i64(rows, r, 2)?
+            latest_by_acct.insert(acct_id, bal)
+            r = r + 1
+        }
+        let in_range = (from_date.is_empty() || cur_date >= from_date) &&
+            (to_date.is_empty() || cur_date <= to_date)
+        if in_range {
+            let assets: i64 = 0
+            let liabilities: i64 = 0
+            for k in latest_by_acct.keys_view() {
+                let bal = latest_by_acct.lookup(k) ?? 0
+                if bal >= 0 { assets = assets + bal } else { liabilities = liabilities + bal }
+            }
+            points.push(NetWorthPoint {
+                date: move cur_date,
+                assets_cents: assets,
+                liabilities_cents: liabilities,
+                net_worth_cents: assets + liabilities,
+            })
+        }
+    }
+
+    let latest = if points.is_empty() { 0 } else { points[points.len() - 1].net_worth_cents }
+    NetWorthResponse { points: move points, latest_net_worth_cents: latest }
+}
+
+/// Computes monthly cashflow totals, excluding hidden rows, transfer pairs, and transfer categories.
+pub fn monthly_cashflow(mut db: bsqlite.Database, from_month: str, to_month: str) -> CashflowResponse needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let where_sql = "WHERE t.is_hidden = 0 AND t.transfer_pair_id IS NULL AND COALESCE(c.kind, 'expense') != 'transfer'"
+    let params: Vec<bsqlite.OwnedVal> = []
+    if !from_month.is_empty() {
+        where_sql.push(" AND substr(t.date, 1, 7) >= ?")
+        params.push(bsqlite.OwnedVal.text(from_month))
+    }
+    if !to_month.is_empty() {
+        where_sql.push(" AND substr(t.date, 1, 7) <= ?")
+        params.push(bsqlite.OwnedVal.text(to_month))
+    }
+
+    let sql = r#"
+        SELECT
+            substr(t.date, 1, 7) AS ym,
+            SUM(CASE WHEN t.amount_cents > 0 THEN t.amount_cents ELSE 0 END),
+            SUM(CASE WHEN t.amount_cents < 0 THEN t.amount_cents ELSE 0 END)
+        FROM transactions t
+        LEFT JOIN categories c ON c.id = t.category_id
+    "#
+    sql.push(where_sql)
+    sql.push(" GROUP BY ym ORDER BY ym ASC")
+
+    let rows = db.query_params(sql, params.view_of())?
+    let months: Vec<MonthlyCashflowPoint> = []
+    for r in 0..rows.len() {
+        let inc = cell_i64(rows, r, 1)?
+        let exp = cell_i64(rows, r, 2)?
+        months.push(MonthlyCashflowPoint {
+            month: cell_str(rows, r, 0)?,
+            income_cents: inc,
+            expense_cents: exp,
+            net_cents: inc + exp,
+        })
+    }
+    CashflowResponse { months: move months }
+}
