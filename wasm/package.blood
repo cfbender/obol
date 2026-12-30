@@ -1,0 +1,9 @@
+Package {
+    name: "obol_web"
+    version: "0.1.0"
+    toolchain: "0.0.28"
+    entry: "obol_web.open_app"
+    ffi: .Some { value: Ffi {
+        symbols: ["open_app", "reduce_app", "close_app"]
+    } }
+}

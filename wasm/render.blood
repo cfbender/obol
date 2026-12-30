@@ -1,0 +1,468 @@
+namespace obol_web
+
+priv fn filtered_nw_points(points: Vec<NetWorthPoint>, range: str) -> Vec<NetWorthPoint> {
+    if range == "all" || points.is_empty() { return points.clone() }
+    let keep: u64 = if range == "30d" { 30u64 } else if range == "90d" { 90u64 } else { 365u64 }
+    if points.len() <= keep { return points.clone() }
+    let start = points.len() - keep
+    let out: Vec<NetWorthPoint> = []
+    for i in start..points.len() {
+        out.push(points[i].clone())
+    }
+    move out
+}
+
+priv fn palette_display_name(id: str) -> str {
+    if id == "prussian-folio" { return "Prussian Folio" }
+    if id == "celadon-mint" { return "Celadon Mint" }
+    if id == "corinth-obsidian" { return "Corinth Obsidian" }
+    if id == "byzantine-plum" { return "Byzantine Plum" }
+    if id == "nautilus-slate" { return "Nautilus Slate" }
+    "Attic Vellum"
+}
+
+priv fn render_specimen(c1: str, c2: str, c3: str) -> str {
+    "<span class=\"specimen\" aria-hidden=\"true\"><i style=\"background:$c1\"></i><i style=\"background:$c2\"></i><i style=\"background:$c3\"></i></span>"
+}
+
+priv fn render_active_specimen(id: str) -> str {
+    if id == "prussian-folio" { return render_specimen("#f3f5f8", "#184a88", "#a62924") }
+    if id == "celadon-mint" { return render_specimen("#eef3ef", "#1b5f3d", "#9e3322") }
+    if id == "corinth-obsidian" { return render_specimen("#141311", "#e0ae52", "#f08070") }
+    if id == "byzantine-plum" { return render_specimen("#17131a", "#e39c5c", "#f37d86") }
+    if id == "nautilus-slate" { return render_specimen("#10171f", "#52cfc6", "#f48374") }
+    render_specimen("#f5f0e5", "#165c50", "#9e2b22")
+}
+
+priv struct PaletteSpec {
+    id: str,
+    name: str,
+    note: str,
+    c1: str,
+    c2: str,
+    c3: str,
+}
+
+priv fn render_palette_option(active: str, p: PaletteSpec) -> str {
+    let is_active = active == p.id
+    let cls = if is_active { "palette-opt active" } else { "palette-opt" }
+    let checked = if is_active { "true" } else { "false" }
+    let out = "<button type=\"button\" role=\"menuitemradio\" aria-checked=\"$checked\" class=\"$cls\" data-action=\"set_palette\" data-value=\"${p.id}\">"
+    out.push(render_specimen(p.c1, p.c2, p.c3))
+    out.push("<span class=\"palette-opt-meta\"><span class=\"palette-opt-name\">${p.name}</span><span class=\"palette-opt-note\">${p.note}</span></span>")
+    if is_active {
+        out.push("<span class=\"palette-opt-check\" aria-hidden=\"true\">&#10003;</span>")
+    }
+    out.push("</button>")
+    out
+}
+
+priv fn render_palette_switcher(s: AppState) -> str {
+    let exp = if s.palette_menu_open { "true" } else { "false" }
+    let active_name = palette_display_name(s.palette)
+    let out = "<div class=\"palette-wrap\">"
+    out.push("<button type=\"button\" class=\"palette-btn\" data-action=\"toggle_palette_menu\" aria-haspopup=\"menu\" aria-expanded=\"$exp\" aria-label=\"Color palette: $active_name\">")
+    out.push(render_active_specimen(s.palette))
+    out.push("<span class=\"palette-label\">$active_name</span>")
+    out.push("<span class=\"palette-caret\" aria-hidden=\"true\">&#9662;</span>")
+    out.push("</button>")
+    if s.palette_menu_open {
+        let light_editions: Vec<PaletteSpec> = [
+            PaletteSpec { id: "attic-vellum", name: "Attic Vellum", note: "Parchment, verdigris", c1: "#f5f0e5", c2: "#165c50", c3: "#9e2b22" },
+            PaletteSpec { id: "prussian-folio", name: "Prussian Folio", note: "Cotton paper, Prussian blue", c1: "#f3f5f8", c2: "#184a88", c3: "#a62924" },
+            PaletteSpec { id: "celadon-mint", name: "Celadon Mint", note: "Mineral celadon, forest jade", c1: "#eef3ef", c2: "#1b5f3d", c3: "#9e3322" },
+        ]
+        let dark_editions: Vec<PaletteSpec> = [
+            PaletteSpec { id: "corinth-obsidian", name: "Corinth Obsidian", note: "Volcanic slate, electrum gold", c1: "#141311", c2: "#e0ae52", c3: "#f08070" },
+            PaletteSpec { id: "byzantine-plum", name: "Byzantine Plum", note: "Aubergine charcoal, copper", c1: "#17131a", c2: "#e39c5c", c3: "#f37d86" },
+            PaletteSpec { id: "nautilus-slate", name: "Nautilus Slate", note: "Maritime slate, patina teal", c1: "#10171f", c2: "#52cfc6", c3: "#f48374" },
+        ]
+        out.push("<div class=\"palette-menu\" role=\"menu\" aria-label=\"Mintmark palettes\">")
+        out.push("<div class=\"palette-group\"><div class=\"palette-group-label\">Light editions</div>")
+        for p in light_editions {
+            out.push(render_palette_option(s.palette, p))
+        }
+        out.push("</div><div class=\"palette-group\"><div class=\"palette-group-label\">Dark editions</div>")
+        for p in dark_editions {
+            out.push(render_palette_option(s.palette, p))
+        }
+        out.push("</div></div>")
+    }
+    out.push("</div>")
+    out
+}
+
+priv fn render_error_block(title: str, detail: str) -> str {
+    let out = "<div class=\"state-block state-error\" role=\"alert\"><div>"
+    out.push("<div class=\"state-title\">${escape_html(title)}</div>")
+    out.push("<div class=\"state-msg\">${escape_html(detail)}</div>")
+    out.push("</div><button type=\"button\" class=\"btn-subtle\" data-action=\"retry_load\">Try again</button></div>")
+    out
+}
+
+priv fn render_nav(s: AppState) -> str {
+    let rev_count = s.review_queue.transactions.len()
+    let ov_cls = if s.route == "/" { "nav-btn active" } else { "nav-btn" }
+    let ac_cls = if s.route == "/accounts" { "nav-btn active" } else { "nav-btn" }
+    let tx_cls = if s.route == "/transactions" { "nav-btn active" } else { "nav-btn" }
+    let ov_cur = if s.route == "/" { " aria-current=\"page\"" } else { "" }
+    let ac_cur = if s.route == "/accounts" { " aria-current=\"page\"" } else { "" }
+    let tx_cur = if s.route == "/transactions" { " aria-current=\"page\"" } else { "" }
+
+    let out = "<header class=\"topbar\"><div class=\"topbar-inner\"><div class=\"topbar-left\">"
+    out.push("<a href=\"/\" class=\"brand\" data-nav=\"/\"><svg class=\"coin-mark\" viewBox=\"0 0 24 24\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9.5\" stroke=\"currentColor\" stroke-width=\"1.75\"/><circle cx=\"12\" cy=\"12\" r=\"5.5\" stroke=\"currentColor\" stroke-width=\"1.1\" stroke-dasharray=\"2 1.8\"/><path d=\"M12 8.2v7.6M9.5 12h5\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"/></svg><span>Obol</span></a>")
+    out.push("<nav class=\"nav\" aria-label=\"Primary\">")
+    out.push("<a href=\"/\" class=\"$ov_cls\" data-nav=\"/\"$ov_cur>Ledger</a>")
+    out.push("<a href=\"/accounts\" class=\"$ac_cls\" data-nav=\"/accounts\"$ac_cur>Accounts</a>")
+    out.push("<a href=\"/transactions\" class=\"$tx_cls\" data-nav=\"/transactions\"$tx_cur>Transactions")
+    if rev_count > 0 {
+        out.push(" <span class=\"nav-count num\" aria-label=\"$rev_count need review\">$rev_count</span>")
+    }
+    out.push("</a></nav></div>")
+    out.push("<div class=\"topbar-right\">")
+    out.push(render_palette_switcher(s))
+    out.push("</div></div></header>")
+    if !s.flash.is_empty() {
+        let fcls = if s.flash_error { "flash-banner flash-err" } else { "flash-banner flash-ok" }
+        let msg = escape_html(s.flash)
+        out.push("<div class=\"status-bar\" role=\"status\" aria-live=\"polite\"><div class=\"$fcls\"><span>$msg</span><button type=\"button\" class=\"flash-close\" aria-label=\"Dismiss message\" data-action=\"dismiss_flash\">&times;</button></div></div>")
+    }
+    out
+}
+
+priv fn render_overview(s: AppState) -> str {
+    let out = ""
+    if !s.accounts_error.is_empty() {
+        out.push(render_error_block("Could not load account balances", s.accounts_error))
+    } else {
+        let pts = filtered_nw_points(s.net_worth.points, s.nw_range)
+        let latest_nw = if !pts.is_empty() { pts[pts.len() - 1].net_worth_cents } else { s.accounts.net_worth_cents }
+        let delta_nw: i64 = if pts.len() >= 2 { pts[pts.len() - 1].net_worth_cents - pts[0].net_worth_cents } else { 0 }
+        let delta_cls = if delta_nw >= 0 { "folio-delta pos num" } else { "folio-delta neg num" }
+        let delta_lbl = if pts.len() >= 2 {
+            let start_d = format_short_date(pts[0].date)
+            "${format_usd_signed(delta_nw)} since $start_d"
+        } else {
+            "Current balance total"
+        }
+
+        let latest_inc: i64 = 0
+        let latest_exp_mag: i64 = 0
+        let latest_net: i64 = 0
+        let latest_month = "Latest month"
+        if !s.cashflow.months.is_empty() {
+            let m = s.cashflow.months[s.cashflow.months.len() - 1]
+            latest_inc = m.income_cents
+            latest_exp_mag = if m.expense_cents < 0 { -m.expense_cents } else { m.expense_cents }
+            latest_net = m.net_cents
+            latest_month = format_short_month(m.month)
+        }
+        let save_rate = if latest_inc > 0 { (latest_net * 100) / latest_inc } else { 0 }
+        let net_cls = if latest_net >= 0 { "folio-stat-val pos num" } else { "folio-stat-val neg num" }
+        let acct_word = if s.accounts.accounts.len() == 1 { "account" } else { "accounts" }
+
+        out.push("<section class=\"folio-head\" aria-label=\"Ledger summary\">")
+        out.push("<div><div class=\"folio-primary-label\">Net worth</div>")
+        out.push("<h1 class=\"folio-figure num\">${escape_html(format_usd(latest_nw))}</h1>")
+        out.push("<div class=\"$delta_cls\">${escape_html(delta_lbl)}</div></div>")
+
+        out.push("<div class=\"folio-figures\">")
+        out.push("<div><div class=\"folio-stat-label\">Assets</div><div class=\"folio-stat-val num\">${escape_html(format_usd(s.accounts.total_assets_cents))}</div><div class=\"folio-stat-sub\"><span>${s.accounts.accounts.len()} $acct_word</span></div></div>")
+        out.push("<div><div class=\"folio-stat-label\">Liabilities</div><div class=\"folio-stat-val num\">${escape_html(format_usd(s.accounts.total_liabilities_cents))}</div></div>")
+        out.push("<div><div class=\"folio-stat-label\">Cashflow (${escape_html(latest_month)})</div><div class=\"$net_cls\">${escape_html(format_usd_signed(latest_net))}</div><div class=\"folio-stat-sub num\"><span>In ${escape_html(format_usd(latest_inc))}</span><span>Out ${escape_html(format_usd(latest_exp_mag))}</span><span>${save_rate}% saved</span></div></div>")
+        out.push("</div></section>")
+    }
+
+    // Charts band directly on the ledger sheet
+    if !s.charts_error.is_empty() {
+        out.push(render_error_block("Could not load ledger charts", s.charts_error))
+    } else {
+        let pts = filtered_nw_points(s.net_worth.points, s.nw_range)
+        out.push("<section class=\"charts-band\" aria-label=\"Balances and cashflow\">")
+        out.push("<div class=\"chart-col\"><div class=\"section-head\"><h2 class=\"section-title\">Net worth</h2><div class=\"seg\" role=\"group\" aria-label=\"Timeframe\">")
+        let ranges: Vec<str> = ["30d", "90d", "1y", "all"]
+        let labels: Vec<str> = ["30D", "90D", "1Y", "All"]
+        for i in 0..ranges.len() {
+            let active = s.nw_range == ranges[i]
+            let cls = if active { "seg-btn active" } else { "seg-btn" }
+            let pressed = if active { "true" } else { "false" }
+            out.push("<button type=\"button\" class=\"$cls\" aria-pressed=\"$pressed\" data-action=\"set_nw_range\" data-value=\"${ranges[i]}\">${labels[i]}</button>")
+        }
+        out.push("</div></div>")
+        out.push(render_net_worth_svg(pts))
+        out.push("</div>")
+
+        out.push("<div class=\"chart-col\"><div class=\"section-head\"><h2 class=\"section-title\">Monthly cashflow</h2><div class=\"legend\"><span class=\"legend-item\"><i class=\"swatch inc\" aria-hidden=\"true\"></i>Income</span><span class=\"legend-item\"><i class=\"swatch exp\" aria-hidden=\"true\"></i>Spending</span></div></div>")
+        out.push(render_cashflow_svg(s.cashflow.months))
+        out.push("</div></section>")
+    }
+
+    // Review Queue section
+    let rev_len = s.review_queue.transactions.len()
+    out.push("<section class=\"ledger-section\" aria-label=\"Needs review\"><div class=\"section-head\"><h2 class=\"section-title\">Needs review</h2>")
+    if rev_len > 0 {
+        out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"open_review_queue\">Open full queue ($rev_len)</button>")
+    }
+    out.push("</div>")
+    if !s.review_error.is_empty() {
+        out.push(render_error_block("Could not load review queue", s.review_error))
+    } else if rev_len == 0 {
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">All caught up. No transactions need review.</div></div>")
+    } else {
+        out.push("<div class=\"review-list\">")
+        let shown: u64 = if rev_len > 5 { 5u64 } else { rev_len }
+        for i in 0..shown {
+            let t = s.review_queue.transactions[i]
+            let amt_cls = if t.amount_cents > 0 { "review-amt num pos" } else { "review-amt num" }
+            let cat_lbl = if t.category_name.is_empty() { "Uncategorized" } else { t.category_name.clone() }
+            out.push("<div class=\"review-row\" data-key=\"rev-${t.id}\">")
+            out.push("<div class=\"review-date num\">${escape_html(format_short_date(t.date))}</div>")
+            out.push("<div class=\"review-merchant\">${escape_html(t.merchant_name)}</div>")
+            out.push("<div class=\"review-meta\"><span>${escape_html(t.account_name)}</span><span>${escape_html(cat_lbl)}</span></div>")
+            out.push("<div class=\"$amt_cls\">${escape_html(format_usd(t.amount_cents))}</div>")
+            out.push("<button type=\"button\" class=\"btn-approve\" data-action=\"toggle_tx_review\" data-tx=\"${t.id}\" data-flag=\"false\">Mark reviewed</button>")
+            out.push("</div>")
+        }
+        out.push("</div>")
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn account_group_title(t: str) -> str {
+    if t == "checking" || t == "savings" { return "Cash" }
+    if t == "credit" { return "Credit cards" }
+    if t == "investment" || t == "retirement" || t == "hsa" { return "Investments and retirement" }
+    "Loans and other"
+}
+
+priv fn format_account_type(t: str) -> str {
+    if t == "checking" { return "Checking" }
+    if t == "savings" { return "Savings" }
+    if t == "credit" { return "Credit card" }
+    if t == "investment" { return "Brokerage" }
+    if t == "retirement" { return "Retirement" }
+    if t == "hsa" { return "HSA" }
+    if t == "loan" { return "Loan" }
+    t.clone()
+}
+
+priv fn render_account_group(accounts: Vec<AccountSummary>, title: str) -> str {
+    let matched: Vec<AccountSummary> = []
+    let group_total: i64 = 0
+    for a in accounts {
+        if account_group_title(a.account_type) == title {
+            group_total = group_total + a.current_balance_cents
+            matched.push(a.clone())
+        }
+    }
+    if matched.is_empty() { return "" }
+    let out = "<section class=\"ledger-section\"><div class=\"acct-group-head\"><h2 class=\"section-title\">${escape_html(title)}</h2><div class=\"group-total num\">${escape_html(format_usd(group_total))}</div></div><div class=\"acct-list\">"
+    for a in matched {
+        let bal_cls = if a.current_balance_cents < 0 { "acct-bal num neg" } else { "acct-bal num" }
+        let tx_word = if a.transaction_count == 1 { "entry" } else { "entries" }
+        let snap_word = if a.snapshot_count == 1 { "snapshot" } else { "snapshots" }
+        let type_lbl = format_account_type(a.account_type)
+        out.push("<button type=\"button\" class=\"acct-row\" data-action=\"open_account\" data-tx=\"${a.id}\">")
+        out.push("<div><div class=\"acct-name\">${escape_html(a.display_name)}</div><div class=\"acct-inst\">${escape_html(a.institution_name)}, ${escape_html(type_lbl)}</div></div>")
+        out.push("<div class=\"acct-activity num\"><span>${a.transaction_count} $tx_word</span><span>${a.snapshot_count} $snap_word</span></div>")
+        out.push("<div class=\"$bal_cls\">${escape_html(format_usd(a.current_balance_cents))}</div>")
+        out.push("</button>")
+    }
+    out.push("</div></section>")
+    out
+}
+
+priv fn render_accounts(s: AppState) -> str {
+    if !s.accounts_error.is_empty() {
+        return render_error_block("Could not load accounts", s.accounts_error)
+    }
+    let acct_word = if s.accounts.accounts.len() == 1 { "account" } else { "accounts" }
+    let out = "<section class=\"folio-head\" aria-label=\"Balance sheet summary\">"
+    out.push("<div><div class=\"folio-primary-label\">Balance sheet</div>")
+    out.push("<h1 class=\"folio-figure num\">${escape_html(format_usd(s.accounts.net_worth_cents))}</h1>")
+    out.push("<div class=\"folio-delta section-meta\">Net worth across ${s.accounts.accounts.len()} $acct_word</div></div>")
+    out.push("<div class=\"folio-figures folio-2\">")
+    out.push("<div><div class=\"folio-stat-label\">Total assets</div><div class=\"folio-stat-val num\">${escape_html(format_usd(s.accounts.total_assets_cents))}</div></div>")
+    out.push("<div><div class=\"folio-stat-label\">Total liabilities</div><div class=\"folio-stat-val num neg\">${escape_html(format_usd(s.accounts.total_liabilities_cents))}</div></div>")
+    out.push("</div></section>")
+
+    if s.accounts.accounts.is_empty() {
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">No accounts imported yet. Import a Monarch transactions or balances CSV to populate your balance sheet.</div></div>")
+        return out
+    }
+    out.push("<div class=\"acct-groups\">")
+    let groups: Vec<str> = ["Cash", "Credit cards", "Investments and retirement", "Loans and other"]
+    for g in groups {
+        out.push(render_account_group(s.accounts.accounts, g))
+    }
+    out.push("</div>")
+    out
+}
+
+priv fn render_category_options(cats: Vec<CategorySummary>, selected_id: i64, empty_label: str) -> str {
+    let sel0 = if selected_id == 0 { " selected" } else { "" }
+    let out = "<option value=\"0\"$sel0>${escape_html(empty_label)}</option>"
+    for c in cats {
+        let sel = if c.id == selected_id { " selected" } else { "" }
+        out.push("<option value=\"${c.id}\"$sel>${escape_html(c.name)}</option>")
+    }
+    out
+}
+
+priv fn render_editor_drawer(ed: EditorDraft, cats: Vec<CategorySummary>) -> str {
+    let out = "<tr class=\"editor-row\" data-key=\"ed-${ed.tx_id}\"><td colspan=\"6\"><div class=\"editor-band\">"
+    if !ed.error.is_empty() {
+        out.push("<div class=\"editor-err\" role=\"alert\">${escape_html(ed.error)}</div>")
+    }
+    out.push("<div class=\"editor-grid\">")
+    out.push("<label class=\"field\"><span>Merchant</span><input type=\"text\" data-input=\"edit_merchant\" value=\"${escape_html(ed.merchant_name)}\"/></label>")
+    out.push("<label class=\"field\"><span>Notes</span><input type=\"text\" data-input=\"edit_notes\" value=\"${escape_html(ed.notes)}\" placeholder=\"Add a note\"/></label>")
+    out.push("<div class=\"field-actions\"><button type=\"button\" class=\"btn-primary\" data-action=\"save_details\">Save details</button><button type=\"button\" class=\"btn-subtle\" data-action=\"close_editor\">Close</button></div>")
+    out.push("</div>")
+
+    out.push("<div class=\"splits-head\"><div><span class=\"splits-title\">Transaction splits</span><span class=\"section-meta num\">Total ${escape_html(format_usd(ed.parent_cents))}</span></div>")
+    out.push("<div class=\"splits-head-actions\">")
+    if !ed.splits.is_empty() {
+        match split_remainder_cents(ed) {
+            .Some(0) => out.push("<span class=\"rem-badge rem-ok num\">$$0.00 remaining</span>")
+            .Some(rem) => out.push("<span class=\"rem-badge rem-warn num\">${escape_html(format_usd(rem))} remaining</span>")
+            .None => out.push("<span class=\"rem-badge rem-warn\">Enter valid amounts</span>")
+        }
+    }
+    out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"add_split\">Add split</button>")
+    out.push("</div></div>")
+
+    if !ed.splits.is_empty() {
+        out.push("<div class=\"splits-list\">")
+        for idx in 0..ed.splits.len() {
+            let sp = ed.splits[idx]
+            let row_num = idx + 1
+            out.push("<div class=\"split-row\" data-key=\"sp-$idx\">")
+            out.push("<select class=\"cat-select\" aria-label=\"Split $row_num category\" data-change=\"edit_split_cat\" data-index=\"$idx\">")
+            out.push(render_category_options(cats, sp.category_id, "Uncategorized"))
+            out.push("</select>")
+            out.push("<input type=\"text\" inputmode=\"decimal\" aria-label=\"Split $row_num amount\" class=\"split-amt num\" data-input=\"edit_split_amt\" data-index=\"$idx\" value=\"${escape_html(sp.amount_text)}\" placeholder=\"-0.00\"/>")
+            out.push("<input type=\"text\" aria-label=\"Split $row_num note\" class=\"split-note\" data-input=\"edit_split_notes\" data-index=\"$idx\" value=\"${escape_html(sp.notes)}\" placeholder=\"Split note\"/>")
+            out.push("<button type=\"button\" class=\"btn-icon\" aria-label=\"Remove split $row_num\" title=\"Remove split\" data-action=\"remove_split\" data-index=\"$idx\">&times;</button>")
+            out.push("</div>")
+        }
+        out.push("</div>")
+        let can_save = split_remainder_cents(ed) is .Some(0)
+        let dis = if !can_save || ed.saving { " disabled" } else { "" }
+        out.push("<div class=\"splits-foot\"><button type=\"button\" class=\"btn-primary\" data-action=\"save_splits\"$dis>Save splits</button><button type=\"button\" class=\"btn-subtle\" data-action=\"clear_splits\">Clear splits</button></div>")
+    }
+    out.push("</div></td></tr>")
+    out
+}
+
+priv fn render_transactions(s: AppState) -> str {
+    let has_filter = !s.filter_search.is_empty() || s.filter_account_id > 0 || s.filter_category_id > 0 || s.filter_review_only
+    let rev_cls = if s.filter_review_only { "btn-toggle active" } else { "btn-toggle" }
+    let rev_pressed = if s.filter_review_only { "true" } else { "false" }
+
+    let out = "<section class=\"ledger-section\">"
+    out.push("<div class=\"page-head\"><h1 class=\"page-title\">Transactions</h1><span class=\"section-meta num\">${s.transactions.total} entries</span></div>")
+
+    out.push("<div class=\"toolbar\" role=\"search\" aria-label=\"Filter transactions\">")
+    out.push("<input type=\"search\" class=\"search-input\" aria-label=\"Search transactions\" placeholder=\"Search merchants, statements, or notes\" data-input=\"set_search\" value=\"${escape_html(s.filter_search)}\"/>")
+    out.push("<select class=\"filter-select\" aria-label=\"Filter by account\" data-change=\"set_account_filter\"><option value=\"0\">All accounts</option>")
+    for a in s.accounts.accounts {
+        let sel = if a.id == s.filter_account_id { " selected" } else { "" }
+        out.push("<option value=\"${a.id}\"$sel>${escape_html(a.display_name)}</option>")
+    }
+    out.push("</select>")
+    out.push("<select class=\"filter-select\" aria-label=\"Filter by category\" data-change=\"set_category_filter\">")
+    out.push(render_category_options(s.categories.categories, s.filter_category_id, "All categories"))
+    out.push("</select>")
+    out.push("<button type=\"button\" class=\"$rev_cls\" aria-pressed=\"$rev_pressed\" data-action=\"toggle_review_only\">Needs review</button>")
+    if has_filter {
+        out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"clear_filters\">Clear</button>")
+    }
+    out.push("</div>")
+
+    if !s.transactions_error.is_empty() {
+        out.push(render_error_block("Could not load transactions", s.transactions_error))
+        out.push("</section>")
+        return out
+    }
+
+    if s.transactions.transactions.is_empty() {
+        let empty_msg = if has_filter {
+            "No transactions match your current filters."
+        } else {
+            "No transactions recorded yet."
+        }
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">$empty_msg</div></div></section>")
+        return out
+    }
+
+    out.push("<div class=\"table-wrap\"><table class=\"tx-table\"><thead><tr><th>Date</th><th>Merchant</th><th class=\"acct-col\">Account</th><th>Category</th><th class=\"num\">Amount</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
+    for t in s.transactions.transactions {
+        let amt_cls = if t.amount_cents > 0 { "num pos" } else { "num" }
+        let editing = s.editor is .Some(ed) && ed.tx_id == t.id
+        let row_cls = if editing { "tx-row is-editing" } else { "tx-row" }
+        out.push("<tr class=\"$row_cls\" data-key=\"tx-${t.id}\">")
+        out.push("<td class=\"tx-date num\">${escape_html(format_short_date(t.date))}</td>")
+        out.push("<td class=\"tx-merch-cell\"><div class=\"tx-merchant\">${escape_html(t.merchant_name)}")
+        if !t.splits.is_empty() {
+            out.push("<span class=\"status-tag status-split\">${t.splits.len()} splits</span>")
+        }
+        if t.needs_review {
+            out.push("<span class=\"status-tag status-review\">Review</span>")
+        }
+        out.push("</div>")
+        let sub_parts = ""
+        if !t.notes.is_empty() { sub_parts.push(t.notes) }
+        else if t.raw_description != t.merchant_name { sub_parts.push(t.raw_description) }
+        if !sub_parts.is_empty() || !t.tags.is_empty() {
+            out.push("<div class=\"tx-sub\">${escape_html(sub_parts)}")
+            for tag in t.tags {
+                out.push("<span class=\"tag-chip\">${escape_html(tag)}</span>")
+            }
+            out.push("</div>")
+        }
+        out.push("</td>")
+        out.push("<td class=\"tx-acct\">${escape_html(t.account_name)}</td>")
+        out.push("<td class=\"tx-cat\">")
+        if !t.splits.is_empty() {
+            out.push("<span class=\"split-label\">Split (${t.splits.len()})</span>")
+        } else {
+            out.push("<select class=\"cat-select\" aria-label=\"Category for ${escape_html(t.merchant_name)}\" data-change=\"set_tx_category\" data-tx=\"${t.id}\">")
+            out.push(render_category_options(s.categories.categories, t.category_id, "Uncategorized"))
+            out.push("</select>")
+        }
+        out.push("</td>")
+        out.push("<td class=\"tx-amt $amt_cls\">${escape_html(format_usd(t.amount_cents))}</td>")
+        let rev_btn_cls = if t.needs_review { "btn-icon rev-pending" } else { "btn-icon rev-done" }
+        let next_flag = if t.needs_review { "false" } else { "true" }
+        let rev_label = if t.needs_review { "Mark ${escape_html(t.merchant_name)} reviewed" } else { "Flag ${escape_html(t.merchant_name)} for review" }
+        let rev_pressed_row = if !t.needs_review { "true" } else { "false" }
+        let ed_cls = if editing { "btn-subtle active" } else { "btn-subtle" }
+        let ed_exp = if editing { "true" } else { "false" }
+        out.push("<td class=\"tx-actions\"><div class=\"tx-actions-inner\"><button type=\"button\" class=\"$rev_btn_cls\" aria-label=\"$rev_label\" aria-pressed=\"$rev_pressed_row\" title=\"$rev_label\" data-action=\"toggle_tx_review\" data-tx=\"${t.id}\" data-flag=\"$next_flag\">&#10003;</button><button type=\"button\" class=\"$ed_cls\" aria-expanded=\"$ed_exp\" data-action=\"open_editor\" data-tx=\"${t.id}\">Split / Edit</button></div></td>")
+        out.push("</tr>")
+        if s.editor is .Some(ed) && ed.tx_id == t.id {
+            out.push(render_editor_drawer(ed, s.categories.categories))
+        }
+    }
+    out.push("</tbody></table></div></section>")
+    out
+}
+
+pub fn render_app(s: AppState) -> str {
+    let out = "<div class=\"shell\">"
+    out.push(render_nav(s))
+    out.push("<main class=\"main\">")
+    if !s.loaded && s.accounts.accounts.is_empty() && s.transactions.transactions.is_empty() {
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">Loading ledger...</div></div>")
+    } else if s.route == "/accounts" {
+        out.push(render_accounts(s))
+    } else if s.route == "/transactions" {
+        out.push(render_transactions(s))
+    } else {
+        out.push(render_overview(s))
+    }
+    out.push("</main></div>")
+    out
+}

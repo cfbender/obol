@@ -1,0 +1,738 @@
+namespace obol_web
+
+@derive(std.Json)
+pub struct AccountSummary {
+    pub id: i64 = 0,
+    pub institution_name: str = "",
+    pub name: str = "",
+    pub display_name: str = "",
+    pub mask: str = "",
+    pub account_type: str = "",
+    pub currency: str = "",
+    pub current_balance_cents: i64 = 0,
+    pub include_in_net_worth: bool = true,
+    pub is_hidden: bool = false,
+    pub is_closed: bool = false,
+    pub transaction_count: i64 = 0,
+    pub snapshot_count: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct AccountsResponse {
+    pub accounts: Vec<AccountSummary> = [],
+    pub total_assets_cents: i64 = 0,
+    pub total_liabilities_cents: i64 = 0,
+    pub net_worth_cents: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct CategorySummary {
+    pub id: i64 = 0,
+    pub group_name: str = "",
+    pub name: str = "",
+    pub kind: str = "",
+    pub rollover_enabled: bool = false,
+    pub is_hidden: bool = false,
+}
+
+@derive(std.Json)
+pub struct CategoriesResponse {
+    pub categories: Vec<CategorySummary> = [],
+}
+
+@derive(std.Json)
+pub struct TransactionSplitView {
+    pub id: i64 = 0,
+    pub category_id: i64 = 0,
+    pub category_name: str = "",
+    pub amount_cents: i64 = 0,
+    pub notes: str = "",
+}
+
+@derive(std.Json)
+pub struct TransactionView {
+    pub id: i64 = 0,
+    pub account_id: i64 = 0,
+    pub account_name: str = "",
+    pub date: str = "",
+    pub amount_cents: i64 = 0,
+    pub merchant_name: str = "",
+    pub raw_description: str = "",
+    pub category_id: i64 = 0,
+    pub category_name: str = "",
+    pub category_group: str = "",
+    pub category_kind: str = "",
+    pub notes: str = "",
+    pub is_pending: bool = false,
+    pub is_hidden: bool = false,
+    pub needs_review: bool = false,
+    pub import_source: str = "",
+    pub tags: Vec<str> = [],
+    pub splits: Vec<TransactionSplitView> = [],
+}
+
+@derive(std.Json)
+pub struct TransactionsResponse {
+    pub transactions: Vec<TransactionView> = [],
+    pub total: i64 = 0,
+    pub limit: i64 = 100,
+    pub offset: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct NetWorthResponse {
+    pub points: Vec<NetWorthPoint> = [],
+    pub latest_net_worth_cents: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct CashflowResponse {
+    pub months: Vec<MonthlyCashflowPoint> = [],
+}
+
+@derive(std.Json)
+pub struct SplitDraft {
+    pub category_id: i64 = 0,
+    pub amount_text: str = "",
+    pub notes: str = "",
+}
+
+@derive(std.Json)
+pub struct EditorDraft {
+    pub tx_id: i64 = 0,
+    pub parent_cents: i64 = 0,
+    pub merchant_name: str = "",
+    pub notes: str = "",
+    pub splits: Vec<SplitDraft> = [],
+    pub saving: bool = false,
+    pub error: str = "",
+}
+
+@derive(std.Json)
+pub struct HttpCommand {
+    pub kind: str = "",
+    pub method: str = "GET",
+    pub path: str = "",
+    pub body: str = "",
+    pub tx_id: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct ActionInput {
+    pub action: str = "",
+    pub path: str = "",
+    pub value: str = "",
+    pub tx_id: i64 = 0,
+    pub index: i64 = 0,
+    pub flag: bool = false,
+    pub kind: str = "",
+    pub ok: bool = true,
+    pub payload: str = "",
+    pub error: str = "",
+}
+
+@derive(std.Json)
+pub struct FrameOutput {
+    pub html: str = "",
+    pub push_url: str = "",
+    pub palette: str = "",
+    pub requests: Vec<HttpCommand> = [],
+}
+
+@derive(Copy, std.Json)
+pub struct PatchCategoryPayload {
+    pub category_id: i64,
+}
+
+@derive(Copy, std.Json)
+pub struct PatchReviewPayload {
+    pub needs_review: bool,
+}
+
+@derive(std.Json)
+pub struct PatchDetailsPayload {
+    pub merchant_name: str,
+    pub notes: str,
+}
+
+@derive(std.Json)
+pub struct SplitItemPayload {
+    pub category_id: i64,
+    pub amount_cents: i64,
+    pub notes: str,
+}
+
+@derive(std.Json)
+pub struct SplitsPutPayload {
+    pub splits: Vec<SplitItemPayload>,
+}
+
+pub struct AppState {
+    pub route: str = "/",
+    pub palette: str = "attic-vellum",
+    pub palette_menu_open: bool = false,
+    pub nw_range: str = "all",
+    pub accounts: AccountsResponse = AccountsResponse {},
+    pub categories: CategoriesResponse = CategoriesResponse {},
+    pub net_worth: NetWorthResponse = NetWorthResponse {},
+    pub cashflow: CashflowResponse = CashflowResponse {},
+    pub transactions: TransactionsResponse = TransactionsResponse {},
+    pub review_queue: TransactionsResponse = TransactionsResponse {},
+    pub filter_search: str = "",
+    pub filter_account_id: i64 = 0,
+    pub filter_category_id: i64 = 0,
+    pub filter_review_only: bool = false,
+    pub editor: Option<EditorDraft> = .None,
+    pub flash: str = "",
+    pub flash_error: bool = false,
+    pub loaded: bool = false,
+    pub accounts_loaded: bool = false,
+    pub transactions_loaded: bool = false,
+    pub charts_loaded: bool = false,
+    pub accounts_error: str = "",
+    pub transactions_error: str = "",
+    pub charts_error: str = "",
+    pub review_error: str = "",
+}
+
+priv fn normalize_route(path: str) -> str {
+    if path == "/accounts" { return "/accounts" }
+    if path == "/transactions" { return "/transactions" }
+    "/"
+}
+
+pub fn normalize_palette(id: str) -> str {
+    if id == "attic-vellum"
+        || id == "prussian-folio"
+        || id == "celadon-mint"
+        || id == "corinth-obsidian"
+        || id == "byzantine-plum"
+        || id == "nautilus-slate"
+    {
+        return id.clone()
+    }
+    "attic-vellum"
+}
+
+pub fn transactions_query_path(s: AppState) -> str {
+    let out = "/api/v1/transactions?limit=150"
+    if s.filter_account_id > 0 {
+        out.push("&account_id=")
+        std.text.push_i64(mut out, s.filter_account_id)
+    }
+    if s.filter_category_id > 0 {
+        out.push("&category_id=")
+        std.text.push_i64(mut out, s.filter_category_id)
+    }
+    if s.filter_review_only {
+        out.push("&needs_review=true")
+    }
+    let q = s.filter_search.trim()
+    if !q.is_empty() {
+        out.push("&q=")
+        out.push(url_encode_query(q))
+    }
+    out
+}
+
+priv fn queue_tx_fetch(s: AppState, mut f: FrameOutput) {
+    f.requests.push(HttpCommand {
+        kind: "transactions",
+        method: "GET",
+        path: transactions_query_path(s),
+    })
+}
+
+priv fn queue_initial_fetches(s: AppState, mut f: FrameOutput) {
+    f.requests.push(HttpCommand { kind: "accounts", method: "GET", path: "/api/v1/accounts" })
+    f.requests.push(HttpCommand { kind: "categories", method: "GET", path: "/api/v1/categories" })
+    f.requests.push(HttpCommand { kind: "net_worth", method: "GET", path: "/api/v1/net-worth" })
+    f.requests.push(HttpCommand { kind: "cashflow", method: "GET", path: "/api/v1/cashflow" })
+    f.requests.push(HttpCommand { kind: "review", method: "GET", path: "/api/v1/transactions?needs_review=true&limit=25" })
+    queue_tx_fetch(s, mut f)
+}
+
+priv fn find_tx(list: Vec<TransactionView>, tx_id: i64) -> Option<TransactionView> {
+    for t in list {
+        if t.id == tx_id { return .Some(t.clone()) }
+    }
+    .None
+}
+
+priv fn replace_tx_in_list(mut list: Vec<TransactionView>, updated: TransactionView) {
+    for i in 0..list.len() {
+        if list[i].id == updated.id {
+            list[i] = updated.clone()
+            return
+        }
+    }
+}
+
+priv fn sync_review_queue(mut q: TransactionsResponse, updated: TransactionView) {
+    let next: Vec<TransactionView> = []
+    let found = false
+    for item in q.transactions {
+        if item.id == updated.id {
+            found = true
+            if updated.needs_review { next.push(updated.clone()) }
+        } else {
+            next.push(item.clone())
+        }
+    }
+    if !found && updated.needs_review {
+        next.push(updated.clone())
+    }
+    q.total = next.len().to_i64()
+    q.transactions = move next
+}
+
+pub fn split_remainder_cents(draft: EditorDraft) -> Option<i64> {
+    let sum: i64 = 0
+    for sp in draft.splits {
+        let .Some(c) = parse_dollars_cents(sp.amount_text) else { return .None }
+        if c == 0 { return .None }
+        sum = sum + c
+    }
+    .Some(draft.parent_cents - sum)
+}
+
+priv fn open_tx_editor(mut s: AppState, tx_id: i64) {
+    let found = find_tx(s.transactions.transactions, tx_id)
+    let tx_opt = if found.is_some() { move found } else { find_tx(s.review_queue.transactions, tx_id) }
+    let .Some(tx) = move tx_opt else { return }
+    let drafts: Vec<SplitDraft> = []
+    for sp in tx.splits {
+        drafts.push(SplitDraft {
+            category_id: sp.category_id,
+            amount_text: format_input_dollars(sp.amount_cents),
+            notes: sp.notes.clone(),
+        })
+    }
+    s.editor = .Some(EditorDraft {
+        tx_id: tx.id,
+        parent_cents: tx.amount_cents,
+        merchant_name: tx.merchant_name.clone(),
+        notes: tx.notes.clone(),
+        splits: move drafts,
+    })
+}
+
+priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
+    if !a.ok {
+        let msg = if a.error.is_empty() { "Could not reach Obol server" } else { a.error.clone() }
+        if a.kind == "accounts" {
+            s.accounts_error = move msg
+            s.accounts_loaded = true
+            s.loaded = true
+        } else if a.kind == "transactions" {
+            s.transactions_error = move msg
+            s.transactions_loaded = true
+            s.loaded = true
+        } else if a.kind == "net_worth" || a.kind == "cashflow" {
+            s.charts_error = move msg
+            s.charts_loaded = true
+            s.loaded = true
+        } else if a.kind == "review" {
+            s.review_error = move msg
+            s.loaded = true
+        } else {
+            s.flash = msg.clone()
+            s.flash_error = true
+            if s.editor is .Some(orig) {
+                let ed = orig.clone()
+                ed.saving = false
+                ed.error = move msg
+                s.editor = .Some(move ed)
+            }
+        }
+        return
+    }
+    if a.kind == "accounts" {
+        if (try std.json.decode<AccountsResponse>(a.payload)).ok() is .Some(v) {
+            s.accounts = move v
+            s.accounts_error = ""
+        } else {
+            s.accounts_error = "Could not parse accounts response"
+        }
+        s.accounts_loaded = true
+        s.loaded = true
+    } else if a.kind == "categories" {
+        if (try std.json.decode<CategoriesResponse>(a.payload)).ok() is .Some(v) {
+            s.categories = move v
+        }
+    } else if a.kind == "net_worth" {
+        if (try std.json.decode<NetWorthResponse>(a.payload)).ok() is .Some(v) {
+            s.net_worth = move v
+            s.charts_error = ""
+        } else {
+            s.charts_error = "Could not parse net worth series"
+        }
+        s.charts_loaded = true
+        s.loaded = true
+    } else if a.kind == "cashflow" {
+        if (try std.json.decode<CashflowResponse>(a.payload)).ok() is .Some(v) {
+            s.cashflow = move v
+            s.charts_error = ""
+        } else {
+            s.charts_error = "Could not parse cashflow series"
+        }
+        s.charts_loaded = true
+        s.loaded = true
+    } else if a.kind == "transactions" {
+        if (try std.json.decode<TransactionsResponse>(a.payload)).ok() is .Some(v) {
+            s.transactions = move v
+            s.transactions_error = ""
+        } else {
+            s.transactions_error = "Could not parse transactions response"
+        }
+        s.transactions_loaded = true
+        s.loaded = true
+    } else if a.kind == "review" {
+        if (try std.json.decode<TransactionsResponse>(a.payload)).ok() is .Some(v) {
+            s.review_queue = move v
+            s.review_error = ""
+        } else {
+            s.review_error = "Could not parse review queue"
+        }
+        s.loaded = true
+    } else if a.kind == "patch_tx" || a.kind == "put_splits" {
+        if (try std.json.decode<TransactionView>(a.payload)).ok() is .Some(updated) {
+            replace_tx_in_list(mut s.transactions.transactions, updated)
+            sync_review_queue(mut s.review_queue, updated)
+            if s.filter_review_only && !updated.needs_review {
+                queue_tx_fetch(s, mut f)
+            }
+            if a.kind == "put_splits" {
+                s.flash = if updated.splits.is_empty() { "Splits cleared" } else { "Splits saved" }
+                s.editor = .None
+            } else {
+                s.flash = "Saved changes"
+                if s.editor is .Some(orig) {
+                    if orig.tx_id == updated.id {
+                        let ed = orig.clone()
+                        ed.saving = false
+                        ed.merchant_name = updated.merchant_name.clone()
+                        ed.notes = updated.notes.clone()
+                        ed.error = ""
+                        s.editor = .Some(move ed)
+                    }
+                }
+            }
+            s.flash_error = false
+            f.requests.push(HttpCommand { kind: "cashflow", method: "GET", path: "/api/v1/cashflow" })
+        }
+    }
+}
+
+pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
+    let f = FrameOutput {}
+    if a.action == "init" {
+        s.route = normalize_route(a.path)
+        if !a.value.is_empty() {
+            s.palette = normalize_palette(a.value)
+        }
+        f.palette = s.palette.clone()
+        queue_initial_fetches(s, mut f)
+    } else if a.action == "navigate" {
+        let next = normalize_route(a.path)
+        s.route = next.clone()
+        s.editor = .None
+        s.palette_menu_open = false
+        s.flash = ""
+        f.push_url = move next
+    } else if a.action == "toggle_palette_menu" {
+        s.palette_menu_open = !s.palette_menu_open
+    } else if a.action == "close_palette_menu" {
+        s.palette_menu_open = false
+    } else if a.action == "set_palette" {
+        s.palette = normalize_palette(a.value)
+        s.palette_menu_open = false
+        f.palette = s.palette.clone()
+    } else if a.action == "escape" {
+        if s.palette_menu_open {
+            s.palette_menu_open = false
+        } else {
+            s.editor = .None
+        }
+    } else if a.action == "retry_load" {
+        let queued = false
+        if !s.accounts_error.is_empty() {
+            s.accounts_error = ""
+            f.requests.push(HttpCommand { kind: "accounts", method: "GET", path: "/api/v1/accounts" })
+            queued = true
+        }
+        if !s.charts_error.is_empty() {
+            s.charts_error = ""
+            f.requests.push(HttpCommand { kind: "net_worth", method: "GET", path: "/api/v1/net-worth" })
+            f.requests.push(HttpCommand { kind: "cashflow", method: "GET", path: "/api/v1/cashflow" })
+            queued = true
+        }
+        if !s.review_error.is_empty() {
+            s.review_error = ""
+            f.requests.push(HttpCommand { kind: "review", method: "GET", path: "/api/v1/transactions?needs_review=true&limit=25" })
+            queued = true
+        }
+        if !s.transactions_error.is_empty() {
+            s.transactions_error = ""
+            queue_tx_fetch(s, mut f)
+            queued = true
+        }
+        if !queued {
+            queue_initial_fetches(s, mut f)
+        }
+    } else if a.action == "open_account" {
+        s.filter_account_id = a.tx_id
+        s.filter_category_id = 0
+        s.filter_review_only = false
+        s.filter_search = ""
+        s.route = "/transactions"
+        s.editor = .None
+        s.palette_menu_open = false
+        f.push_url = "/transactions"
+        queue_tx_fetch(s, mut f)
+    } else if a.action == "open_review_queue" {
+        s.filter_review_only = true
+        s.filter_account_id = 0
+        s.filter_category_id = 0
+        s.filter_search = ""
+        s.route = "/transactions"
+        s.editor = .None
+        s.palette_menu_open = false
+        f.push_url = "/transactions"
+        queue_tx_fetch(s, mut f)
+    } else if a.action == "set_nw_range" {
+        if a.value == "30d" || a.value == "90d" || a.value == "1y" || a.value == "all" {
+            s.nw_range = a.value.clone()
+        }
+    } else if a.action == "set_search" {
+        s.filter_search = a.value.clone()
+        queue_tx_fetch(s, mut f)
+    } else if a.action == "set_account_filter" {
+        s.filter_account_id = (try std.num.parse_i64(a.value)).ok() ?? 0
+        queue_tx_fetch(s, mut f)
+    } else if a.action == "set_category_filter" {
+        s.filter_category_id = (try std.num.parse_i64(a.value)).ok() ?? 0
+        queue_tx_fetch(s, mut f)
+    } else if a.action == "toggle_review_only" {
+        s.filter_review_only = !s.filter_review_only
+        queue_tx_fetch(s, mut f)
+    } else if a.action == "clear_filters" {
+        s.filter_search = ""
+        s.filter_account_id = 0
+        s.filter_category_id = 0
+        s.filter_review_only = false
+        queue_tx_fetch(s, mut f)
+    } else if a.action == "set_tx_category" {
+        let cid = (try std.num.parse_i64(a.value)).ok() ?? 0
+        f.requests.push(HttpCommand {
+            kind: "patch_tx",
+            method: "PATCH",
+            path: "/api/v1/transactions/${a.tx_id}",
+            body: std.json.encode(PatchCategoryPayload { category_id: cid }),
+            tx_id: a.tx_id,
+        })
+    } else if a.action == "toggle_tx_review" {
+        f.requests.push(HttpCommand {
+            kind: "patch_tx",
+            method: "PATCH",
+            path: "/api/v1/transactions/${a.tx_id}",
+            body: std.json.encode(PatchReviewPayload { needs_review: a.flag }),
+            tx_id: a.tx_id,
+        })
+    } else if a.action == "open_editor" {
+        if s.editor is .Some(ed) && ed.tx_id == a.tx_id {
+            s.editor = .None
+        } else {
+            open_tx_editor(mut s, a.tx_id)
+        }
+    } else if a.action == "close_editor" {
+        s.editor = .None
+    } else if a.action == "edit_merchant" {
+        if s.editor is .Some(orig) {
+            let ed = orig.clone()
+            ed.merchant_name = a.value.clone()
+            s.editor = .Some(move ed)
+        }
+    } else if a.action == "edit_notes" {
+        if s.editor is .Some(orig) {
+            let ed = orig.clone()
+            ed.notes = a.value.clone()
+            s.editor = .Some(move ed)
+        }
+    } else if a.action == "save_details" {
+        if s.editor is .Some(orig) {
+            let ed = orig.clone()
+            let trimmed = ed.merchant_name.trim()
+            if trimmed.is_empty() {
+                ed.error = "Merchant name cannot be empty"
+                s.editor = .Some(move ed)
+            } else {
+                ed.saving = true
+                ed.error = ""
+                let tx_id = ed.tx_id
+                let body = std.json.encode(PatchDetailsPayload { merchant_name: trimmed, notes: ed.notes.clone() })
+                s.editor = .Some(move ed)
+                f.requests.push(HttpCommand {
+                    kind: "patch_tx",
+                    method: "PATCH",
+                    path: "/api/v1/transactions/$tx_id",
+                    body: move body,
+                    tx_id,
+                })
+            }
+        }
+    } else if a.action == "add_split" {
+        if s.editor is .Some(orig) {
+            let ed = orig.clone()
+            let default_cat = if !s.categories.categories.is_empty() { s.categories.categories[0].id } else { 0 }
+            if ed.splits.is_empty() {
+                let half = ed.parent_cents / 2
+                let rest = ed.parent_cents - half
+                ed.splits.push(SplitDraft { category_id: default_cat, amount_text: format_input_dollars(half), notes: "" })
+                ed.splits.push(SplitDraft { category_id: default_cat, amount_text: format_input_dollars(rest), notes: "" })
+            } else {
+                let rem = split_remainder_cents(ed) ?? 0
+                ed.splits.push(SplitDraft { category_id: default_cat, amount_text: format_input_dollars(rem), notes: "" })
+            }
+            ed.error = ""
+            s.editor = .Some(move ed)
+        }
+    } else if a.action == "remove_split" {
+        if s.editor is .Some(orig) {
+            let ed = orig.clone()
+            let idx = a.index
+            let next: Vec<SplitDraft> = []
+            for i in 0..ed.splits.len() {
+                if i.to_i64() != idx { next.push(ed.splits[i].clone()) }
+            }
+            ed.splits = move next
+            ed.error = ""
+            s.editor = .Some(move ed)
+        }
+    } else if a.action == "edit_split_cat" {
+        if s.editor is .Some(orig) {
+            let ed = orig.clone()
+            let idx = a.index.to_u64()
+            if idx < ed.splits.len() {
+                ed.splits[idx].category_id = (try std.num.parse_i64(a.value)).ok() ?? 0
+            }
+            s.editor = .Some(move ed)
+        }
+    } else if a.action == "edit_split_amt" {
+        if s.editor is .Some(orig) {
+            let ed = orig.clone()
+            let idx = a.index.to_u64()
+            if idx < ed.splits.len() {
+                ed.splits[idx].amount_text = a.value.clone()
+            }
+            s.editor = .Some(move ed)
+        }
+    } else if a.action == "edit_split_notes" {
+        if s.editor is .Some(orig) {
+            let ed = orig.clone()
+            let idx = a.index.to_u64()
+            if idx < ed.splits.len() {
+                ed.splits[idx].notes = a.value.clone()
+            }
+            s.editor = .Some(move ed)
+        }
+    } else if a.action == "save_splits" {
+        if s.editor is .Some(orig) {
+            let ed = orig.clone()
+            let items: Vec<SplitItemPayload> = []
+            let valid = true
+            let sum: i64 = 0
+            for sp in ed.splits {
+                if parse_dollars_cents(sp.amount_text) is .Some(c) && c != 0 {
+                    sum = sum + c
+                    items.push(SplitItemPayload {
+                        category_id: sp.category_id,
+                        amount_cents: c,
+                        notes: sp.notes.clone(),
+                    })
+                } else {
+                    valid = false
+                }
+            }
+            if !valid {
+                ed.error = "Every split needs a non-zero dollar amount"
+                s.editor = .Some(move ed)
+            } else if !items.is_empty() && sum != ed.parent_cents {
+                let diff = format_usd(ed.parent_cents - sum)
+                ed.error = "Splits must match transaction total ($diff remaining)"
+                s.editor = .Some(move ed)
+            } else {
+                ed.saving = true
+                ed.error = ""
+                let tx_id = ed.tx_id
+                let body = std.json.encode(SplitsPutPayload { splits: move items })
+                s.editor = .Some(move ed)
+                f.requests.push(HttpCommand {
+                    kind: "put_splits",
+                    method: "PUT",
+                    path: "/api/v1/transactions/$tx_id/splits",
+                    body: move body,
+                    tx_id,
+                })
+            }
+        }
+    } else if a.action == "clear_splits" {
+        if s.editor is .Some(orig) {
+            let ed = orig.clone()
+            ed.saving = true
+            ed.error = ""
+            let tx_id = ed.tx_id
+            s.editor = .Some(move ed)
+            f.requests.push(HttpCommand {
+                kind: "put_splits",
+                method: "PUT",
+                path: "/api/v1/transactions/$tx_id/splits",
+                body: "{\"splits\":[]}",
+                tx_id,
+            })
+        }
+    } else if a.action == "response" {
+        handle_response(mut s, a, mut f)
+    } else if a.action == "dismiss_flash" {
+        s.flash = ""
+        s.flash_error = false
+    }
+
+    f.html = render_app(s)
+    move f
+}
+
+priv struct Session {
+    state: AppState,
+    pending: str = "",
+}
+
+@export("open_app")
+pub fn open_app() -> u64 {
+    std.hot.box_new(Session { state: AppState {} })
+}
+
+@export("close_app")
+pub fn close_app(handle: u64) {
+    std.hot.box_drop<Session>(handle)
+}
+
+@export("reduce_app")
+pub fn reduce_app(handle: u64, input: [u8], mut output: [u8]) -> u32 {
+    let decoded = try std.json.decode_bytes<ActionInput>(input)
+    let .Ok(action) = move decoded else { return 0u32 }
+    let session = std.hot.box_take<Session>(handle)
+    if session.pending.is_empty() {
+        let frame = reduce_action(mut session.state, action)
+        session.pending = std.json.encode(frame)
+    }
+    let len = session.pending.len()
+    if len <= output.len() {
+        for i in 0..len {
+            output[i] = session.pending.byte(i)
+        }
+        session.pending = ""
+    }
+    std.hot.box_put(handle, move session)
+    len.to_u32()
+}

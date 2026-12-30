@@ -1,0 +1,197 @@
+namespace obol_web
+
+pub fn escape_html(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == 38u8 { out.push_str("&amp;") }
+        else if b == 60u8 { out.push_str("&lt;") }
+        else if b == 62u8 { out.push_str("&gt;") }
+        else if b == 34u8 { out.push_str("&quot;") }
+        else if b == 39u8 { out.push_str("&#39;") }
+        else { out.push_byte(b) }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn abs_u64(v: i64) -> u64 {
+    if v == -9223372036854775807 - 1 { 9223372036854775808u64 }
+    else if v < 0 { (-v).to_u64() }
+    else { v.to_u64() }
+}
+
+priv fn format_with_commas(n: u64) -> str {
+    let raw = ""
+    std.text.push_u64(mut raw, n)
+    let len = raw.len()
+    if len <= 3 { return raw }
+    let out = std.bytes.Bytes.with_capacity(len + len / 3)
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 { out.push_byte(44u8) }
+        out.push_byte(raw.byte(i))
+    }
+    (try out.to_str()).ok() ?? raw
+}
+
+/// Formats signed cents as "$1,234.56" or "-$45.20".
+pub fn format_usd(cents: i64) -> str {
+    let neg = cents < 0
+    let a = abs_u64(cents)
+    let whole = a / 100u64
+    let frac = a % 100u64
+    let out = if neg { "-$" } else { "$" }
+    out.push(format_with_commas(whole))
+    out.push(".")
+    if frac < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+/// Formats signed cents with explicit "+" on positive values: "+$4,200.00", "-$142.35", "$0.00".
+pub fn format_usd_signed(cents: i64) -> str {
+    if cents > 0 { "+${format_usd(cents)}" } else { format_usd(cents) }
+}
+
+/// Formats cents as plain decimal dollars for text inputs (e.g. "-45.20", "12.50").
+pub fn format_input_dollars(cents: i64) -> str {
+    let neg = cents < 0
+    let a = abs_u64(cents)
+    let whole = a / 100u64
+    let frac = a % 100u64
+    let out = if neg { "-" } else { "" }
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac < 10u64 { out.push("0") }
+    std.text.push_u64(mut out, frac)
+    out
+}
+
+/// Formats cents compactly for chart axes (e.g. "$42.5k", "-$1.2k", "$850").
+pub fn format_compact_usd(cents: i64) -> str {
+    let neg = cents < 0
+    let dollars = abs_u64(cents) / 100u64
+    let prefix = if neg { "-$" } else { "$" }
+    if dollars >= 1000000u64 {
+        let m = dollars / 1000000u64
+        let tenths = (dollars % 1000000u64) / 100000u64
+        if tenths == 0u64 { return "${prefix}${m}M" }
+        let out = "$prefix$m."
+        std.text.push_u64(mut out, tenths)
+        out.push("M")
+        return out
+    }
+    if dollars >= 1000u64 {
+        let k = dollars / 1000u64
+        let tenths = (dollars % 1000u64) / 100u64
+        let out = "$prefix"
+        std.text.push_u64(mut out, k)
+        if tenths > 0u64 && k < 100u64 {
+            out.push(".")
+            std.text.push_u64(mut out, tenths)
+        }
+        out.push("k")
+        return out
+    }
+    let out = "$prefix"
+    std.text.push_u64(mut out, dollars)
+    out
+}
+
+priv fn month_abbrev(mm: str) -> str {
+    match mm {
+        "01" => "Jan", "02" => "Feb", "03" => "Mar", "04" => "Apr",
+        "05" => "May", "06" => "Jun", "07" => "Jul", "08" => "Aug",
+        "09" => "Sep", "10" => "Oct", "11" => "Nov", "12" => "Dec",
+        _ => mm.clone()
+    }
+}
+
+/// Formats "YYYY-MM-DD" as "Nov 5" (or returns raw string if non-standard).
+pub fn format_short_date(iso: str) -> str {
+    let parts = iso.split("-")
+    if parts.len() != 3 { return iso.clone() }
+    let day = (try std.num.parse_u64(parts[2])).ok() ?? 0u64
+    let out = month_abbrev(parts[1])
+    out.push(" ")
+    if day > 0u64 { std.text.push_u64(mut out, day) } else { out.push(parts[2]) }
+    out
+}
+
+/// Formats "YYYY-MM" as "Nov '26".
+pub fn format_short_month(ym: str) -> str {
+    let parts = ym.split("-")
+    if parts.len() != 2 { return ym.clone() }
+    let out = month_abbrev(parts[1])
+    if parts[0].len() == 4 {
+        out.push(" '")
+        out.push(parts[0][2..4])
+    }
+    out
+}
+
+/// Parses a dollar input string (e.g. "-40.00", "22.4", "$15") into exact i64 cents.
+pub fn parse_dollars_cents(raw: str) -> Option<i64> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    let i = 0u64
+    let n = s.len()
+    let neg = false
+    while i < n {
+        let b = s.byte(i)
+        if b == 45u8 { neg = !neg; i = i + 1 }
+        else if b == 43u8 || b == 36u8 || b == 32u8 { i = i + 1 }
+        else { break }
+    }
+    if i >= n { return .None }
+    let dollars: i64 = 0
+    let cents: i64 = 0
+    let frac = 0u64
+    let saw_dot = false
+    let saw_digit = false
+    let round_up = false
+    while i < n {
+        let b = s.byte(i)
+        if b >= 48u8 && b <= 57u8 {
+            saw_digit = true
+            let d = (b - 48u8).to_i64()
+            if !saw_dot {
+                if dollars > 900000000000000 { return .None }
+                dollars = dollars * 10 + d
+            } else {
+                if frac == 0u64 { cents = d * 10 }
+                else if frac == 1u64 { cents = cents + d }
+                else if frac == 2u64 && d >= 5 { round_up = true }
+                frac = frac + 1u64
+            }
+        } else if b == 44u8 && !saw_dot {
+        } else if b == 46u8 && !saw_dot {
+            saw_dot = true
+        } else {
+            return .None
+        }
+        i = i + 1
+    }
+    if !saw_digit { return .None }
+    let total = dollars * 100 + cents + (if round_up { 1 } else { 0 })
+    .Some(if neg { -total } else { total })
+}
+
+pub fn url_encode_query(s: str) -> str {
+    let hex: str = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let safe = (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8) ||
+            b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+        if safe {
+            out.push_byte(b)
+        } else if b == 32u8 {
+            out.push_byte(43u8)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex.byte((b & 15u8).to_u64()))
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}

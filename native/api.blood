@@ -10,6 +10,8 @@ pub struct ApiError {
     pub error: str,
 }
 
+priv const WEB_CSP: str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'"
+
 priv fn hex_val(b: u8) -> Option<u8> {
     if b >= 48u8 && b <= 57u8 { return .Some(b - 48u8) }
     if b >= 65u8 && b <= 70u8 { return .Some(b - 55u8) }
@@ -130,12 +132,66 @@ pub fn route_get(mut db: bsqlite.Database, path: str, query: str) -> http.Respon
     http.Response.json(404, ApiError { error: "not found" })
 }
 
-pub layer ObolApp(db_path: str, allowed_origin: str): http.App needs { std.sys.Fs } {
+priv fn write_error_response(move err: StoreWriteError) -> http.Response {
+    match move err {
+        .NotFound => http.Response.json(404, ApiError { error: "transaction not found" })
+        .Invalid(msg) => http.Response.json(400, ApiError { error: move msg })
+        .Db => http.Response.json(500, ApiError { error: "database write failed" })
+    }
+}
+
+priv fn serve_static_asset(static_dir: str, path: str) -> http.Response needs { std.sys.Fs } {
+    if static_dir.is_empty() {
+        return http.Response.json(404, ApiError { error: "web ui not configured" })
+    }
+    let filename = ""
+    let content_type = ""
+    if path == "/" || path == "/accounts" || path == "/transactions" {
+        filename = "index.html"
+        content_type = "text/html; charset=utf-8"
+    } else if path == "/assets/obol.wasm" {
+        filename = "obol.wasm"
+        content_type = "application/wasm"
+    } else if path == "/assets/bridge.js" {
+        filename = "bridge.js"
+        content_type = "text/javascript; charset=utf-8"
+    } else if path == "/assets/host.js" {
+        filename = "host.js"
+        content_type = "text/javascript; charset=utf-8"
+    } else if path == "/assets/styles.css" {
+        filename = "styles.css"
+        content_type = "text/css; charset=utf-8"
+    } else {
+        return http.Response.json(404, ApiError { error: "asset not found" })
+    }
+
+    let full = std.path.join(static_dir, filename)
+    let read_res = try std.sys.Fs.read(full)
+    let .Ok(bytes) = move read_res else {
+        return http.Response.json(404, ApiError { error: "asset missing; build wasm/ first" })
+    }
+    http.Response.bytes(200, move bytes)
+        .with_content_type(content_type)
+        .with_header("Content-Security-Policy", WEB_CSP)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Cache-Control", "no-store")
+}
+
+pub layer ObolApp(db_path: str, allowed_origin: str, static_dir: str): http.App needs { std.sys.Fs, std.sys.Clock } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", 10)?
+        b.add(.Get, "/accounts", 11)?
+        b.add(.Get, "/transactions", 12)?
+        b.add(.Get, "/assets/obol.wasm", 13)?
+        b.add(.Get, "/assets/bridge.js", 14)?
+        b.add(.Get, "/assets/host.js", 15)?
+        b.add(.Get, "/assets/styles.css", 16)?
         b.add(.Get, "/healthz", 1)?
         b.add(.Get, "/api/v1/accounts", 2)?
         b.add(.Get, "/api/v1/categories", 3)?
         b.add(.Get, "/api/v1/transactions", 4)?
+        b.add(.Patch, "/api/v1/transactions/{id}", 7)?
+        b.add(.Put, "/api/v1/transactions/{id}/splits", 8)?
         b.add(.Get, "/api/v1/net-worth", 5)?
         b.add(.Get, "/api/v1/cashflow", 6)?
     }
@@ -152,10 +208,18 @@ pub layer ObolApp(db_path: str, allowed_origin: str): http.App needs { std.sys.F
             return move unmatched
         }
         let path = std.text.from_utf8_slice(req.path()) ?? ""
-        let query = std.text.from_utf8_slice(req.query()) ?? ""
         if path == "/healthz" {
             return http.Response.json(200, HealthResponse { status: "ok" })
         }
+        if !path.starts_with("/api/") {
+            return serve_static_asset(static_dir, path)
+        }
+
+        let is_mutation = req.method() is .Patch || req.method() is .Put || req.method() is .Post
+        if is_mutation && (req.header("x-obol-client") ?? "") != "web" {
+            return http.Response.json(403, ApiError { error: "missing X-Obol-Client header" })
+        }
+
         let opened = try bsqlite.Database.open_rw(db_path)
         let .Ok(db) = move opened else {
             return http.Response.json(500, ApiError { error: "database unavailable" })
@@ -164,6 +228,44 @@ pub layer ObolApp(db_path: str, allowed_origin: str): http.App needs { std.sys.F
         if (try configure_db(mut db)).is_err() {
             return http.Response.json(500, ApiError { error: "database configuration failed" })
         }
+
+        let route_id = req.route_id()
+        if route_id == 7u32 {
+            let id_str = req.param(0) ?? ""
+            let .Some(tx_id) = (try std.num.parse_i64(id_str)).ok() else {
+                return http.Response.json(400, ApiError { error: "invalid transaction id" })
+            }
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<TransactionPatch>(raw_body)
+            let .Ok(patch) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid transaction patch json" })
+            }
+            let now_s = std.sys.Clock.wall().ns / 1000000000
+            let updated = try patch_transaction(mut db, tx_id, patch, now_s)
+            return match move updated {
+                .Ok(tx) => http.Response.json(200, tx)
+                .Err(err) => write_error_response(move err)
+            }
+        }
+        if route_id == 8u32 {
+            let id_str = req.param(0) ?? ""
+            let .Some(tx_id) = (try std.num.parse_i64(id_str)).ok() else {
+                return http.Response.json(400, ApiError { error: "invalid transaction id" })
+            }
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<SplitsUpdate>(raw_body)
+            let .Ok(upd) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid splits json" })
+            }
+            let now_s = std.sys.Clock.wall().ns / 1000000000
+            let updated = try replace_transaction_splits(mut db, tx_id, upd, now_s)
+            return match move updated {
+                .Ok(tx) => http.Response.json(200, tx)
+                .Err(err) => write_error_response(move err)
+            }
+        }
+
+        let query = std.text.from_utf8_slice(req.query()) ?? ""
         route_get(mut db, path, query)
     }
 }
@@ -179,7 +281,7 @@ pub fn parse_ipv4(text: str) -> Option<u32> {
     .Some(((a << 24u64) | (b << 16u64) | (c << 8u64) | d).to_u32())
 }
 
-pub fn run_server(db_path: str, host: str, port: u16, public_origin: str) -> u8
+pub fn run_server(db_path: str, host: str, port: u16, public_origin: str, static_dir: str) -> u8
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let .Some(addr) = parse_ipv4(host) else {
         std.sys.Stdio.eprintln("Invalid IPv4 bind address: $host")
@@ -195,8 +297,8 @@ pub fn run_server(db_path: str, host: str, port: u16, public_origin: str) -> u8
         }
     }
     let allowed = if !public_origin.is_empty() { public_origin } else { "http://$host:$port" }
-    std.sys.Stdio.write_out("obol listening on http://$host:$port (db: $db_path)\n")?
-    provide { ObolApp(db_path, allowed) } {
+    std.sys.Stdio.write_out("obol listening on http://$host:$port (db: $db_path, static: $static_dir)\n")?
+    provide { ObolApp(db_path, allowed, static_dir) } {
         let served: Option<()> = try http.serve_with(
             port,
             http.ServeOptions { addr },

@@ -41,6 +41,15 @@ pub struct CategoriesResponse {
 }
 
 @derive(std.Json)
+pub struct TransactionSplitView {
+    pub id: i64,
+    pub category_id: i64,
+    pub category_name: str,
+    pub amount_cents: i64,
+    pub notes: str,
+}
+
+@derive(std.Json)
 pub struct TransactionView {
     pub id: i64,
     pub account_id: i64,
@@ -59,6 +68,28 @@ pub struct TransactionView {
     pub needs_review: bool,
     pub import_source: str,
     pub tags: Vec<str>,
+    pub splits: Vec<TransactionSplitView>,
+}
+
+@derive(std.Json)
+pub struct TransactionPatch {
+    pub category_id: Option<i64> = .None,
+    pub merchant_name: Option<str> = .None,
+    pub notes: Option<str> = .None,
+    pub needs_review: Option<bool> = .None,
+    pub is_hidden: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct SplitInput {
+    pub category_id: i64 = 0,
+    pub amount_cents: i64 = 0,
+    pub notes: str = "",
+}
+
+@derive(std.Json)
+pub struct SplitsUpdate {
+    pub splits: Vec<SplitInput> = [],
 }
 
 @derive(std.Json)
@@ -212,6 +243,193 @@ priv fn load_tags_for_tx(mut db: bsqlite.Database, tx_id: i64) -> Vec<str> needs
     move tags
 }
 
+priv fn load_splits_for_tx(mut db: bsqlite.Database, tx_id: i64) -> Vec<TransactionSplitView> needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let rows = db.query_params(
+        "SELECT s.id, COALESCE(s.category_id, 0), COALESCE(c.name, ''), s.amount_cents, s.notes FROM transaction_splits s LEFT JOIN categories c ON c.id = s.category_id WHERE s.transaction_id = ? ORDER BY s.id ASC",
+        [bsqlite.OwnedVal.Int(tx_id)],
+    )?
+    let out: Vec<TransactionSplitView> = []
+    for r in 0..rows.len() {
+        out.push(TransactionSplitView {
+            id: cell_i64(rows, r, 0)?,
+            category_id: cell_i64(rows, r, 1)?,
+            category_name: cell_str(rows, r, 2)?,
+            amount_cents: cell_i64(rows, r, 3)?,
+            notes: cell_str(rows, r, 4)?,
+        })
+    }
+    move out
+}
+
+priv fn tx_from_row(mut db: bsqlite.Database, rows: bsqlite.RowSet, r: u64) -> TransactionView needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let tx_id = cell_i64(rows, r, 0)?
+    let tags = load_tags_for_tx(mut db, tx_id)?
+    let splits = load_splits_for_tx(mut db, tx_id)?
+    TransactionView {
+        id: tx_id,
+        account_id: cell_i64(rows, r, 1)?,
+        account_name: cell_str(rows, r, 2)?,
+        date: cell_str(rows, r, 3)?,
+        amount_cents: cell_i64(rows, r, 4)?,
+        merchant_name: cell_str(rows, r, 5)?,
+        raw_description: cell_str(rows, r, 6)?,
+        category_id: cell_i64(rows, r, 7)?,
+        category_name: cell_str(rows, r, 8)?,
+        category_group: cell_str(rows, r, 9)?,
+        category_kind: cell_str(rows, r, 10)?,
+        notes: cell_str(rows, r, 11)?,
+        is_pending: cell_i64(rows, r, 12)? != 0,
+        is_hidden: cell_i64(rows, r, 13)? != 0,
+        needs_review: cell_i64(rows, r, 14)? != 0,
+        import_source: cell_str(rows, r, 15)?,
+        tags: move tags,
+        splits: move splits,
+    }
+}
+
+pub fn get_transaction(mut db: bsqlite.Database, tx_id: i64) -> Option<TransactionView> needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let rows = db.query_params(
+        r#"
+        SELECT
+            t.id,
+            t.account_id,
+            COALESCE(a.display_name, a.name),
+            t.date,
+            t.amount_cents,
+            t.merchant_name,
+            t.raw_description,
+            COALESCE(t.category_id, 0),
+            COALESCE(c.name, ''),
+            COALESCE(c.group_name, ''),
+            COALESCE(c.kind, ''),
+            t.notes,
+            t.is_pending,
+            t.is_hidden,
+            t.needs_review,
+            t.import_source
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        LEFT JOIN categories c ON c.id = t.category_id
+        WHERE t.id = ?
+        LIMIT 1
+        "#,
+        [bsqlite.OwnedVal.Int(tx_id)],
+    )?
+    if rows.is_empty() { return .None }
+    .Some(tx_from_row(mut db, rows, 0)?)
+}
+
+pub enum StoreWriteError {
+    NotFound,
+    Invalid(str),
+    Db,
+}
+
+pub fn patch_transaction(mut db: bsqlite.Database, tx_id: i64, patch: TransactionPatch, now_s: i64) -> TransactionView
+    needs { std.sys.Fs } fails { StoreWriteError } {
+    let existing = (try db.query_params("SELECT id FROM transactions WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.Int(tx_id)])).ok()
+        ?? fail StoreWriteError.Db
+    if existing.is_empty() { fail StoreWriteError.NotFound }
+
+    if patch.category_id is .Some(cid) {
+        if cid == 0 {
+            let _ = (try db.exec_params(
+                "UPDATE transactions SET category_id = NULL, category_locked = 1, updated_at = ? WHERE id = ?",
+                [bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(tx_id)],
+            )).ok() ?? fail StoreWriteError.Db
+        } else {
+            let cat_chk = (try db.query_params("SELECT id FROM categories WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.Int(cid)])).ok()
+                ?? fail StoreWriteError.Db
+            if cat_chk.is_empty() { fail StoreWriteError.Invalid("unknown category_id") }
+            let _ = (try db.exec_params(
+                "UPDATE transactions SET category_id = ?, category_locked = 1, updated_at = ? WHERE id = ?",
+                [bsqlite.OwnedVal.Int(cid), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(tx_id)],
+            )).ok() ?? fail StoreWriteError.Db
+        }
+    }
+    if patch.merchant_name is .Some(name) {
+        let trimmed = name.trim()
+        if trimmed.is_empty() { fail StoreWriteError.Invalid("merchant_name cannot be empty") }
+        let _ = (try db.exec_params(
+            "UPDATE transactions SET merchant_name = ?, updated_at = ? WHERE id = ?",
+            [bsqlite.OwnedVal.text(trimmed), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(tx_id)],
+        )).ok() ?? fail StoreWriteError.Db
+    }
+    if patch.notes is .Some(notes) {
+        let _ = (try db.exec_params(
+            "UPDATE transactions SET notes = ?, updated_at = ? WHERE id = ?",
+            [bsqlite.OwnedVal.text(notes), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(tx_id)],
+        )).ok() ?? fail StoreWriteError.Db
+    }
+    if patch.needs_review is .Some(flag) {
+        let _ = (try db.exec_params(
+            "UPDATE transactions SET needs_review = ?, updated_at = ? WHERE id = ?",
+            [bsqlite.OwnedVal.Int(if flag { 1 } else { 0 }), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(tx_id)],
+        )).ok() ?? fail StoreWriteError.Db
+    }
+    if patch.is_hidden is .Some(flag) {
+        let _ = (try db.exec_params(
+            "UPDATE transactions SET is_hidden = ?, updated_at = ? WHERE id = ?",
+            [bsqlite.OwnedVal.Int(if flag { 1 } else { 0 }), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(tx_id)],
+        )).ok() ?? fail StoreWriteError.Db
+    }
+
+    let updated: Option<Option<TransactionView>> = try get_transaction(mut db, tx_id)
+    let .Some(.Some(tx)) = move updated else { fail StoreWriteError.Db }
+    move tx
+}
+
+pub fn replace_transaction_splits(mut db: bsqlite.Database, tx_id: i64, update: SplitsUpdate, now_s: i64) -> TransactionView
+    needs { std.sys.Fs } fails { StoreWriteError } {
+    let parent = (try db.query_params("SELECT amount_cents FROM transactions WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.Int(tx_id)])).ok()
+        ?? fail StoreWriteError.Db
+    if parent.is_empty() { fail StoreWriteError.NotFound }
+    let parent_cents = (try cell_i64(parent, 0, 0)).ok() ?? fail StoreWriteError.Db
+
+    if !update.splits.is_empty() {
+        let sum: i64 = 0
+        for s in update.splits {
+            if s.amount_cents == 0 { fail StoreWriteError.Invalid("split amount cannot be zero") }
+            if s.category_id > 0 {
+                let cat_chk = (try db.query_params("SELECT id FROM categories WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.Int(s.category_id)])).ok()
+                    ?? fail StoreWriteError.Db
+                if cat_chk.is_empty() { fail StoreWriteError.Invalid("unknown split category_id") }
+            }
+            sum = sum + s.amount_cents
+        }
+        if sum != parent_cents {
+            fail StoreWriteError.Invalid("splits must sum to the transaction amount")
+        }
+    }
+
+    let _ = (try db.exec("BEGIN IMMEDIATE")).ok() ?? fail StoreWriteError.Db
+    errdefer { let _ = try db.exec("ROLLBACK") }
+
+    let _ = (try db.exec_params("DELETE FROM transaction_splits WHERE transaction_id = ?", [bsqlite.OwnedVal.Int(tx_id)])).ok()
+        ?? fail StoreWriteError.Db
+    for s in update.splits {
+        let cat_val = if s.category_id > 0 { bsqlite.OwnedVal.Int(s.category_id) } else { bsqlite.OwnedVal.Null }
+        let _ = (try db.exec_params(
+            "INSERT INTO transaction_splits (transaction_id, category_id, amount_cents, notes) VALUES (?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.Int(tx_id),
+                cat_val,
+                bsqlite.OwnedVal.Int(s.amount_cents),
+                bsqlite.OwnedVal.text(s.notes),
+            ],
+        )).ok() ?? fail StoreWriteError.Db
+    }
+    let _ = (try db.exec_params(
+        "UPDATE transactions SET category_locked = 1, updated_at = ? WHERE id = ?",
+        [bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(tx_id)],
+    )).ok() ?? fail StoreWriteError.Db
+    let _ = (try db.exec("COMMIT")).ok() ?? fail StoreWriteError.Db
+
+    let updated: Option<Option<TransactionView>> = try get_transaction(mut db, tx_id)
+    let .Some(.Some(tx)) = move updated else { fail StoreWriteError.Db }
+    move tx
+}
+
 pub fn list_transactions(mut db: bsqlite.Database, filter: TxFilter) -> TransactionsResponse needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let where_sql = "WHERE 1=1"
     let params: Vec<bsqlite.OwnedVal> = []
@@ -287,27 +505,7 @@ pub fn list_transactions(mut db: bsqlite.Database, filter: TxFilter) -> Transact
     let rows = db.query_params(query_sql, page_params.view_of())?
     let txs: Vec<TransactionView> = []
     for r in 0..rows.len() {
-        let tx_id = cell_i64(rows, r, 0)?
-        let tags = load_tags_for_tx(mut db, tx_id)?
-        txs.push(TransactionView {
-            id: tx_id,
-            account_id: cell_i64(rows, r, 1)?,
-            account_name: cell_str(rows, r, 2)?,
-            date: cell_str(rows, r, 3)?,
-            amount_cents: cell_i64(rows, r, 4)?,
-            merchant_name: cell_str(rows, r, 5)?,
-            raw_description: cell_str(rows, r, 6)?,
-            category_id: cell_i64(rows, r, 7)?,
-            category_name: cell_str(rows, r, 8)?,
-            category_group: cell_str(rows, r, 9)?,
-            category_kind: cell_str(rows, r, 10)?,
-            notes: cell_str(rows, r, 11)?,
-            is_pending: cell_i64(rows, r, 12)? != 0,
-            is_hidden: cell_i64(rows, r, 13)? != 0,
-            needs_review: cell_i64(rows, r, 14)? != 0,
-            import_source: cell_str(rows, r, 15)?,
-            tags: move tags,
-        })
+        txs.push(tx_from_row(mut db, rows, r)?)
     }
     TransactionsResponse {
         transactions: move txs,

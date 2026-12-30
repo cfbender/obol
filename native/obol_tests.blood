@@ -213,7 +213,7 @@ test "http api serves json endpoints and enforces origin and method guards" {
             let _ = import_monarch_balances(mut db, bal_csv.view_of(), "", false, 1700000000)?
         }
 
-        provide { ObolApp(db_path, "http://127.0.0.1:8080") } {
+        provide { ObolApp(db_path, "http://127.0.0.1:8080", "") } {
             let health = http.call(.Get, "/healthz")
             assert health.status == 200
             let h_val = std.json.decode<HealthResponse>(std.text.from_utf8_slice(health.body.as_bytes())?)?
@@ -251,6 +251,56 @@ test "http api serves json endpoints and enforces origin and method guards" {
             assert wrong_method.status == 405
             let missing = http.call(.Get, "/api/v1/does-not-exist")
             assert missing.status == 404
+
+            // Mutation guard: missing X-Obol-Client header is rejected
+            let unguarded = http.call(.Patch, "/api/v1/transactions/1", "", "{\"notes\":\"hi\"}")
+            assert unguarded.status == 403
+
+            // Inline PATCH updates merchant, notes, and needs_review
+            let patched = http.call(
+                .Patch,
+                "/api/v1/transactions/1",
+                "X-Obol-Client: web\r\nContent-Type: application/json\r\n",
+                "{\"merchant_name\":\"Trader Joes NYC\",\"notes\":\"weekly run\",\"needs_review\":true}",
+            )
+            assert patched.status == 200
+            let p_tx = std.json.decode<TransactionView>(std.text.from_utf8_slice(patched.body.as_bytes())?)?
+            assert p_tx.merchant_name == "Trader Joes NYC"
+            assert p_tx.notes == "weekly run"
+            assert p_tx.needs_review
+
+            // Unbalanced splits are rejected with 400
+            let bad_splits = http.call(
+                .Put,
+                "/api/v1/transactions/1/splits",
+                "X-Obol-Client: web\r\nContent-Type: application/json\r\n",
+                "{\"splits\":[{\"category_id\":1,\"amount_cents\":-3000,\"notes\":\"half\"}]}",
+            )
+            assert bad_splits.status == 400
+
+            // Balanced splits succeed and persist
+            let ok_splits = http.call(
+                .Put,
+                "/api/v1/transactions/1/splits",
+                "X-Obol-Client: web\r\nContent-Type: application/json\r\n",
+                "{\"splits\":[{\"category_id\":1,\"amount_cents\":-4000,\"notes\":\"food\"},{\"category_id\":1,\"amount_cents\":-2240,\"notes\":\"household\"}]}",
+            )
+            assert ok_splits.status == 200
+            let s_tx = std.json.decode<TransactionView>(std.text.from_utf8_slice(ok_splits.body.as_bytes())?)?
+            assert s_tx.splits.len() == 2
+            assert s_tx.splits[0].amount_cents == -4000
+            assert s_tx.splits[1].amount_cents == -2240
+
+            // Empty splits array clears splits
+            let cleared = http.call(
+                .Put,
+                "/api/v1/transactions/1/splits",
+                "X-Obol-Client: web\r\nContent-Type: application/json\r\n",
+                "{\"splits\":[]}",
+            )
+            assert cleared.status == 200
+            let c_tx = std.json.decode<TransactionView>(std.text.from_utf8_slice(cleared.body.as_bytes())?)?
+            assert c_tx.splits.is_empty()
         }
     }
 }

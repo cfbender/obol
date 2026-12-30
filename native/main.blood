@@ -8,7 +8,7 @@ Usage:
   obol import-monarch-tx <db> <transactions.csv>
   obol import-monarch-balances <db> <balances.csv> [--account NAME] [--negate]
   obol summary <db>
-  obol serve <db> [--host 127.0.0.1] [--port 8080] [--public-origin URL]
+  obol serve <db> [--host 127.0.0.1] [--port 8080] [--public-origin URL] [--static-dir DIR]
 "#
 }
 
@@ -146,13 +146,14 @@ priv fn cmd_summary(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.s
 
 priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
     if args.len() < 2 {
-        std.sys.Stdio.eprintln("Usage: obol serve <db> [--host 127.0.0.1] [--port 8080] [--public-origin URL]")
+        std.sys.Stdio.eprintln("Usage: obol serve <db> [--host 127.0.0.1] [--port 8080] [--public-origin URL] [--static-dir DIR]")
         return 2
     }
     let db_path = args[1]
     let host = "127.0.0.1"
     let port = 8080u16
     let public_origin = std.sys.Env.var("OBOL_PUBLIC_URL") ?? ""
+    let static_dir = std.sys.Env.var("OBOL_STATIC_DIR") ?? "./wasm/dist"
     let i = 2u64
     while i < args.len() {
         if args[i] == "--host" && i + 1 < args.len() {
@@ -169,12 +170,15 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Net, std.sys
         } else if args[i] == "--public-origin" && i + 1 < args.len() {
             public_origin = args[i + 1].clone()
             i = i + 2
+        } else if args[i] == "--static-dir" && i + 1 < args.len() {
+            static_dir = args[i + 1].clone()
+            i = i + 2
         } else {
             std.sys.Stdio.eprintln("Unknown flag: ${args[i]}")
             return 2
         }
     }
-    run_server(db_path, host, port, public_origin)?
+    run_server(db_path, host, port, public_origin, static_dir)?
 }
 
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {

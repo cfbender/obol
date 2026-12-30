@@ -1,0 +1,191 @@
+namespace obol_web
+
+@derive(std.Json)
+pub struct NetWorthPoint {
+    pub date: str = "",
+    pub assets_cents: i64 = 0,
+    pub liabilities_cents: i64 = 0,
+    pub net_worth_cents: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct MonthlyCashflowPoint {
+    pub month: str = "",
+    pub income_cents: i64 = 0,
+    pub expense_cents: i64 = 0,
+    pub net_cents: i64 = 0,
+}
+
+priv fn scale_y(val: i64, min_v: i64, max_v: i64, top: i64, plot_h: i64) -> i64 {
+    let span = max_v - min_v
+    if span <= 0 { return top + plot_h / 2 }
+    let offset = ((val - min_v) * plot_h) / span
+    top + plot_h - offset
+}
+
+pub fn render_net_worth_svg(points: Vec<NetWorthPoint>) -> str {
+    if points.is_empty() {
+        return "<div class=\"state-block\"><div class=\"state-msg\">No balance snapshots yet. Import a Monarch balances CSV to plot net worth.</div></div>"
+    }
+    let w: i64 = 640
+    let h: i64 = 232
+    let pad_l: i64 = 64
+    let pad_r: i64 = 64
+    let pad_t: i64 = 20
+    let pad_b: i64 = 32
+    let plot_w = w - pad_l - pad_r
+    let plot_h = h - pad_t - pad_b
+
+    let min_v = points[0].net_worth_cents
+    let max_v = points[0].net_worth_cents
+    for p in points {
+        if p.net_worth_cents < min_v { min_v = p.net_worth_cents }
+        if p.net_worth_cents > max_v { max_v = p.net_worth_cents }
+    }
+    let pad_v = if max_v == min_v {
+        let base = if min_v < 0 { -min_v } else { min_v }
+        std.num.max<i64>(10000, base / 10)
+    } else {
+        (max_v - min_v) / 8
+    }
+    let lo = min_v - pad_v
+    let hi = max_v + pad_v
+
+    let out = "<svg class=\"chart-svg\" viewBox=\"0 0 $w $h\" role=\"img\" aria-label=\"Net worth over time\">"
+    out.push("<defs><linearGradient id=\"nw-fill\" x1=\"0\" y1=\"0\" x2=\"0\" y2=\"1\"><stop offset=\"0%\" stop-color=\"var(--accent)\" stop-opacity=\"0.16\"/><stop offset=\"100%\" stop-color=\"var(--accent)\" stop-opacity=\"0.0\"/></linearGradient></defs>")
+
+    for step in 0..4 {
+        let s_i = step.to_i64()
+        let val = lo + ((hi - lo) * (3 - s_i)) / 3
+        let y = pad_t + (plot_h * s_i) / 3
+        let x2 = w - pad_r
+        let line_cls = if step == 3 { "chart-axis" } else { "chart-grid" }
+        out.push("<line x1=\"$pad_l\" y1=\"$y\" x2=\"$x2\" y2=\"$y\" class=\"$line_cls\"/>")
+        let lbl = escape_html(format_compact_usd(val))
+        let lx = pad_l - 8
+        let ly = y + 4
+        out.push("<text x=\"$lx\" y=\"$ly\" text-anchor=\"end\" class=\"chart-tick\">$lbl</text>")
+    }
+
+    let n = points.len().to_i64()
+    let line_pts = ""
+    let area_pts = ""
+    let last_x = pad_l
+    let last_y = pad_t + plot_h / 2
+    let bottom_y = pad_t + plot_h
+
+    for idx in 0..points.len() {
+        let i_i = idx.to_i64()
+        let x = if n <= 1 { pad_l + plot_w / 2 } else { pad_l + (plot_w * i_i) / (n - 1) }
+        let y = scale_y(points[idx].net_worth_cents, lo, hi, pad_t, plot_h)
+        if idx > 0 { line_pts.push(" ") }
+        line_pts.push("$x,$y")
+        if idx == 0 {
+            area_pts.push("M$x,$bottom_y L$x,$y")
+        } else {
+            area_pts.push(" L$x,$y")
+        }
+        last_x = x
+        last_y = y
+    }
+
+    if n > 1 {
+        area_pts.push(" L$last_x,$bottom_y Z")
+        out.push("<path d=\"$area_pts\" fill=\"url(#nw-fill)\"/>")
+        out.push("<polyline points=\"$line_pts\" fill=\"none\" stroke=\"var(--accent)\" stroke-width=\"2.2\" stroke-linejoin=\"round\" stroke-linecap=\"round\"/>")
+    }
+    out.push("<circle cx=\"$last_x\" cy=\"$last_y\" r=\"4\" fill=\"var(--accent)\" stroke=\"var(--paper)\" stroke-width=\"2\"/>")
+
+    let end_val_lbl = escape_html(format_compact_usd(points[points.len() - 1].net_worth_cents))
+    let call_x = last_x + 8
+    let call_y = last_y + 4
+    out.push("<text x=\"$call_x\" y=\"$call_y\" text-anchor=\"start\" class=\"chart-callout\">$end_val_lbl</text>")
+
+    let tick_y = h - 10
+    let first_lbl = escape_html(format_short_date(points[0].date))
+    out.push("<text x=\"$pad_l\" y=\"$tick_y\" text-anchor=\"start\" class=\"chart-tick\">$first_lbl</text>")
+    if points.len() >= 3 {
+        let mid_idx = points.len() / 2
+        let mid_x = pad_l + (plot_w * mid_idx.to_i64()) / (n - 1)
+        let mid_lbl = escape_html(format_short_date(points[mid_idx].date))
+        out.push("<text x=\"$mid_x\" y=\"$tick_y\" text-anchor=\"middle\" class=\"chart-tick\">$mid_lbl</text>")
+    }
+    if points.len() >= 2 {
+        let end_lbl = escape_html(format_short_date(points[points.len() - 1].date))
+        let rx = w - pad_r
+        out.push("<text x=\"$rx\" y=\"$tick_y\" text-anchor=\"end\" class=\"chart-tick\">$end_lbl</text>")
+    }
+
+    out.push("</svg>")
+    out
+}
+
+pub fn render_cashflow_svg(months: Vec<MonthlyCashflowPoint>) -> str {
+    if months.is_empty() {
+        return "<div class=\"state-block\"><div class=\"state-msg\">No monthly cashflow yet. Import transactions to compare income and spending.</div></div>"
+    }
+    let start_idx: u64 = if months.len() > 6 { months.len() - 6 } else { 0 }
+    let visible = months.len() - start_idx
+
+    let w: i64 = 440
+    let h: i64 = 232
+    let pad_l: i64 = 56
+    let pad_r: i64 = 12
+    let pad_t: i64 = 20
+    let pad_b: i64 = 32
+    let plot_w = w - pad_l - pad_r
+    let plot_h = h - pad_t - pad_b
+
+    let max_mag: i64 = 10000
+    for i in start_idx..months.len() {
+        let inc = months[i].income_cents
+        let exp = if months[i].expense_cents < 0 { -months[i].expense_cents } else { months[i].expense_cents }
+        if inc > max_mag { max_mag = inc }
+        if exp > max_mag { max_mag = exp }
+    }
+    let ceiling = max_mag + max_mag / 8
+
+    let out = "<svg class=\"chart-svg\" viewBox=\"0 0 $w $h\" role=\"img\" aria-label=\"Monthly income and spending\">"
+    for step in 0..4 {
+        let s_i = step.to_i64()
+        let val = (ceiling * (3 - s_i)) / 3
+        let y = pad_t + (plot_h * s_i) / 3
+        let x2 = w - pad_r
+        let line_cls = if step == 3 { "chart-axis" } else { "chart-grid" }
+        out.push("<line x1=\"$pad_l\" y1=\"$y\" x2=\"$x2\" y2=\"$y\" class=\"$line_cls\"/>")
+        let lbl = escape_html(format_compact_usd(val))
+        let lx = pad_l - 8
+        let ly = y + 4
+        out.push("<text x=\"$lx\" y=\"$ly\" text-anchor=\"end\" class=\"chart-tick\">$lbl</text>")
+    }
+
+    let slot_w = plot_w / visible.to_i64()
+    let bar_w = std.num.clamp<i64>(slot_w / 3, 10, 24)
+    let gap: i64 = 4
+    let base_y = pad_t + plot_h
+
+    for k in 0..visible {
+        let m = months[start_idx + k]
+        let cx = pad_l + slot_w * k.to_i64() + slot_w / 2
+        let inc_h = (std.num.max<i64>(0, m.income_cents) * plot_h) / ceiling
+        let exp_mag = if m.expense_cents < 0 { -m.expense_cents } else { m.expense_cents }
+        let exp_h = (exp_mag * plot_h) / ceiling
+
+        let ix = cx - bar_w - gap / 2
+        let iy = base_y - inc_h
+        if inc_h > 0 {
+            out.push("<rect x=\"$ix\" y=\"$iy\" width=\"$bar_w\" height=\"$inc_h\" rx=\"2\" fill=\"var(--pos)\"/>")
+        }
+        let ex = cx + gap / 2
+        let ey = base_y - exp_h
+        if exp_h > 0 {
+            out.push("<rect x=\"$ex\" y=\"$ey\" width=\"$bar_w\" height=\"$exp_h\" rx=\"2\" fill=\"var(--danger)\"/>")
+        }
+        let lbl = escape_html(format_short_month(m.month))
+        let ty = h - 10
+        out.push("<text x=\"$cx\" y=\"$ty\" text-anchor=\"middle\" class=\"chart-tick\">$lbl</text>")
+    }
+
+    out.push("</svg>")
+    out
+}
