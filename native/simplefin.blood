@@ -385,9 +385,182 @@ pub fn disconnect_simplefin_web(db_path: str) -> bool needs { std.sys.Fs } {
     (try std.sys.Fs.remove(saved_path)).is_ok()
 }
 
-priv fn fail_sync(mut db: bsqlite.Database, msg: str, now_s: i64) -> Result<SyncReport, str>
-    needs { std.sys.Fs } {
-    match try record_sync_failure(mut db, "simplefin", msg, now_s) {
+/// Resolves a SimpleFIN 307/308 `Location` header strictly within the same HTTPS origin
+/// (`scheme`, `host`, and `port`) so Basic Auth credentials are never sent to another host.
+pub fn resolve_same_origin_redirect(current_url: str, location: str) -> Result<str, str> {
+    let loc = location.trim()
+    if loc.is_empty() {
+        return .Err("SimpleFIN redirect missing Location header")
+    }
+    if loc.contains("#") || loc.contains("\\") || loc.contains("@") {
+        return .Err("SimpleFIN redirect Location contains disallowed characters")
+    }
+    let loc_bytes: [u8] = loc
+    for i in 0..loc_bytes.len {
+        let b = loc_bytes[i]
+        if b < 32u8 || b == 127u8 || b == 32u8 {
+            return .Err("SimpleFIN redirect Location contains whitespace or control characters")
+        }
+    }
+    let .Some(orig) = (try http.parse_url(current_url)).ok() else {
+        return .Err("invalid SimpleFIN request URL")
+    }
+    if !(orig.scheme is .Https) || orig.host.contains("@") {
+        return .Err("SimpleFIN request URL must use https://")
+    }
+    let origin = if orig.port == 443u16 {
+        "https://${orig.host}"
+    } else {
+        "https://${orig.host}:${orig.port}"
+    }
+    if loc.starts_with("//") {
+        return .Err("refused cross-origin SimpleFIN redirect")
+    }
+    let candidate = if loc.starts_with("/") {
+        "$origin$loc"
+    } else if loc.starts_with("?") {
+        let base_path = match try orig.target.find("?") {
+            .Ok(q) => orig.target[..q].clone()
+            .Err(_) => orig.target.clone()
+        }
+        "$origin$base_path$loc"
+    } else {
+        loc.clone()
+    }
+    let .Some(target) = (try http.parse_url(candidate)).ok() else {
+        return .Err("malformed SimpleFIN redirect Location")
+    }
+    if !(target.scheme is .Https) || target.host.contains("@") {
+        return .Err("refused non-HTTPS SimpleFIN redirect")
+    }
+    if !std.text.eq_ignore_ascii_case(target.host, orig.host) || target.port != orig.port {
+        return .Err("refused cross-origin SimpleFIN redirect")
+    }
+    .Ok("$origin${target.target}")
+}
+
+/// Computes the redirect wait delay in milliseconds from an optional numeric `Retry-After` header.
+pub fn parse_retry_after_ms(headers: str, default_ms: u64) -> u64 {
+    if default_ms == 0u64 { return 0u64 }
+    if reply_header(headers, "Retry-After") is .Some(raw) {
+        if (try std.num.parse_u64(raw.trim())).ok() is .Some(secs) {
+            let clamped = if secs < 2u64 { 2u64 } else if secs > 30u64 { 30u64 } else { secs }
+            return clamped * 1000u64
+        }
+    }
+    default_ms
+}
+
+priv fn push_scrubbed_text(mut out: str, text: str, max_len: u64) {
+    for raw_tok in text.split(" ") {
+        let cleaned = raw_tok.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+        for piece in cleaned.split(" ") {
+            let tok = piece.trim()
+            if tok.is_empty() { continue }
+            if tok.contains("://") || tok.contains("@") { continue }
+            let add_len = tok.len() + if out.is_empty() { 0u64 } else { 1u64 }
+            if out.len() + add_len > max_len { return }
+            if !out.is_empty() { out.push(" ") }
+            out.push(tok)
+        }
+    }
+}
+
+/// Extracts a short, credential-free error snippet from a non-200 SimpleFIN response body.
+pub fn scrub_simplefin_error_body(raw: [u8]) -> str {
+    let out = ""
+    if raw.len == 0u64 { return move out }
+    let root = std.json.Cursor.new(raw)
+    if (try root.field("errlist")) is .Ok(errlist_v) {
+        let errlist = errlist_v
+        while (errlist.next_elem() ?? .None) is .Some(item) {
+            let msg = cursor_str(item, "msg")
+            if !msg.is_empty() { push_scrubbed_text(mut out, msg, 180u64) }
+        }
+    }
+    if out.is_empty() && (try root.field("errors")) is .Ok(errs_v) {
+        let errs = errs_v
+        while (errs.next_elem() ?? .None) is .Some(item) {
+            if (try item.as_str()) is .Ok(msg) {
+                if !msg.trim().is_empty() { push_scrubbed_text(mut out, msg, 180u64) }
+            }
+        }
+    }
+    if out.is_empty() && (try root.field("x-api-message")) is .Ok(msgs_v) {
+        let msgs = msgs_v
+        while (msgs.next_elem() ?? .None) is .Some(item) {
+            if (try item.as_str()) is .Ok(msg) {
+                if !msg.trim().is_empty() { push_scrubbed_text(mut out, msg, 180u64) }
+            }
+        }
+    }
+    if out.is_empty() {
+        let e = cursor_str(root, "error")
+        if !e.is_empty() { push_scrubbed_text(mut out, e, 180u64) }
+    }
+    if out.is_empty() {
+        let m = cursor_str(root, "message")
+        if !m.is_empty() { push_scrubbed_text(mut out, m, 180u64) }
+    }
+    if !out.is_empty() { return move out }
+
+    let .Some(txt) = (try std.text.from_utf8_slice(raw)).ok() else { return "" }
+    let trimmed = txt.trim()
+    if trimmed.is_empty() || trimmed.starts_with("<") { return "" }
+    push_scrubbed_text(mut out, trimmed, 180u64)
+    move out
+}
+
+/// Performs a SimpleFIN `/accounts` GET request, following bounded same-origin 307/308
+/// long-poll redirects while SimpleFIN Bridge finishes refreshing upstream banks.
+pub fn fetch_simplefin_slice(
+    req_url: str,
+    basic_auth: str,
+    timeout_ms: u64,
+    max_redirects: u64,
+    retry_delay_ms: u64,
+    budget_ms: u64,
+    extra_ca_pem: str,
+    allow_private: bool,
+) -> Result<HttpReply, str> needs { OpenSSL, std.sys.Net, std.sys.Clock } {
+    let url = req_url.clone()
+    let budget_deadline = std.sys.Clock.now() + budget_ms * 1000000u64
+    let hops: u64 = 0
+    loop {
+        let reply = match https_request(.Get, url, basic_auth, "", timeout_ms, 16 * 1024 * 1024, extra_ca_pem, allow_private) {
+            .Ok(r) => move r
+            .Err(e) => return .Err(move e)
+        }
+        if reply.status != 307u16 && reply.status != 308u16 {
+            return .Ok(move reply)
+        }
+        let .Some(loc) = reply_header(reply.headers, "Location") else {
+            return .Err("SimpleFIN returned HTTP ${reply.status} without Location header")
+        }
+        let next_url = match resolve_same_origin_redirect(url, loc) {
+            .Ok(u) => move u
+            .Err(e) => return .Err(move e)
+        }
+        if hops >= max_redirects {
+            return .Err("SimpleFIN Bridge is still preparing account data after ${hops + 1} attempts (HTTP ${reply.status}); try syncing again in a minute")
+        }
+        let wait_ms = parse_retry_after_ms(reply.headers, retry_delay_ms)
+        let now = std.sys.Clock.now()
+        if now + wait_ms * 1000000u64 >= budget_deadline {
+            return .Err("SimpleFIN Bridge is still preparing account data (HTTP ${reply.status}); try syncing again in a minute")
+        }
+        if wait_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: (wait_ms * 1000000u64).to_i64() })
+        }
+        url = move next_url
+        hops = hops + 1
+    }
+}
+
+priv fn fail_sync(mut db: bsqlite.Database, msg: str, started_at: i64) -> Result<SyncReport, str>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let finished_at = std.sys.Clock.wall().ns / 1000000000
+    match try record_sync_failure(mut db, "simplefin", msg, started_at, finished_at) {
         .Ok(_) => {}
         .Err(_) => {}
     }
@@ -423,7 +596,7 @@ pub fn sync_simplefin_from_file(
 
     for (s_ts, e_ts) in slices {
         let req_url = "${access.base_url}/accounts?start-date=$s_ts&end-date=$e_ts&pending=1"
-        let reply = match https_request(.Get, req_url, access.basic_auth, "", 30000, 16 * 1024 * 1024, extra_ca_pem, allow_private) {
+        let reply = match fetch_simplefin_slice(req_url, access.basic_auth, 120000, 8, 5000, 300000, extra_ca_pem, allow_private) {
             .Ok(r) => move r
             .Err(e) => return fail_sync(mut db, e, now_s)
         }
@@ -434,7 +607,13 @@ pub fn sync_simplefin_from_file(
             return fail_sync(mut db, "SimpleFIN authentication failed (HTTP 403): access may be revoked", now_s)
         }
         if reply.status != 200 {
-            return fail_sync(mut db, "SimpleFIN returned HTTP ${reply.status}", now_s)
+            let detail = scrub_simplefin_error_body(reply.body.view_of())
+            let err_msg = if detail.is_empty() {
+                "SimpleFIN returned HTTP ${reply.status}"
+            } else {
+                "SimpleFIN returned HTTP ${reply.status}: $detail"
+            }
+            return fail_sync(mut db, err_msg, now_s)
         }
         let slice_batch = match parse_simplefin_json(reply.body.view_of(), now_s) {
             .Ok(b) => move b

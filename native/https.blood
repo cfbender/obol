@@ -12,7 +12,24 @@ pub shareable extern service OpenSSL {
 
 pub struct HttpReply {
     pub status: u16,
+    pub headers: str = "",
     pub body: std.bytes.Bytes,
+}
+
+/// Looks up the first HTTP response header matching `name` (case-insensitive) and returns its trimmed value.
+pub fn reply_header(headers: str, name: str) -> Option<str> {
+    let target = name.trim()
+    if target.is_empty() { return .None }
+    for raw_line in headers.split("\n") {
+        let line = raw_line.trim()
+        if line.is_empty() { continue }
+        let .Ok(colon) = (try line.find(":")) else { continue }
+        let key = line[..colon].trim()
+        if std.text.eq_ignore_ascii_case(key, target) {
+            return .Some(line[colon + 1..].trim())
+        }
+    }
+    .None
 }
 
 priv fn bare_host(host: str) -> str {
@@ -198,7 +215,9 @@ priv fn read_https_response(session: u64, is_head: bool, max_bytes: u64) -> Resu
         if rx.len() >= 65536 { return .Err("HTTP response headers exceeded 64 KiB") }
         scan = if rx.len() > start + 3 { rx.len() - 3 } else { start }
         let n = OpenSSL.read(session, mut block.slice_mut(0, 16384))
-        if n <= 0 { return .Err("connection closed before response headers") }
+        if n == -2 { return .Err("HTTPS request timed out waiting for response headers") }
+        if n == 0 { return .Err("connection closed before response headers") }
+        if n < 0 { return .Err("TLS read failed before response headers") }
         rx.push_bytes(block.view_range(0, n.to_u64()))
     }
 
@@ -229,12 +248,13 @@ priv fn read_https_response(session: u64, is_head: bool, max_bytes: u64) -> Resu
         }
         let n = OpenSSL.read(session, mut block.slice_mut(0, 16384))
         if n == 0 && parsed_head.framing is .UntilClose { break }
+        if n == -2 { return .Err("HTTPS request timed out reading response body") }
         if n <= 0 { return .Err("truncated HTTPS response body") }
         rx.clear()
         start = 0
         rx.push_bytes(block.view_range(0, n.to_u64()))
     }
-    .Ok(HttpReply { status: parsed_head.status, body: move body })
+    .Ok(HttpReply { status: parsed_head.status, headers: move parsed_head.headers, body: move body })
 }
 
 pub fn write_secret_file(path: str, content: str) -> bool needs { OpenSSL } {

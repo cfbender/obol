@@ -1328,3 +1328,45 @@ test "category emoji defaults custom icon patch and bulk transaction edit" {
         }
     }
 }
+
+test "simplefin redirect validation header lookup retry-after and error body scrubbing" {
+    let hdrs = "Content-Type: application/json\r\nlocation:   /simplefin/accounts?start-date=1&pending=1  \r\nRetry-After: 7\r\n"
+    assert reply_header(hdrs, "Location") == .Some("/simplefin/accounts?start-date=1&pending=1")
+    assert reply_header(hdrs, "retry-after") == .Some("7")
+    assert reply_header(hdrs, "X-Missing").is_none()
+
+    let cur = "https://beta-bridge.simplefin.org/simplefin/accounts?start-date=1&end-date=2&pending=1"
+    // Relative path and query stay on the exact same HTTPS origin
+    assert resolve_same_origin_redirect(cur, "/simplefin/accounts?start-date=1&end-date=2&pending=1")
+        == .Ok("https://beta-bridge.simplefin.org/simplefin/accounts?start-date=1&end-date=2&pending=1")
+    assert resolve_same_origin_redirect(cur, "?start-date=1&pending=1")
+        == .Ok("https://beta-bridge.simplefin.org/simplefin/accounts?start-date=1&pending=1")
+    assert resolve_same_origin_redirect(cur, "https://beta-bridge.simplefin.org:443/simplefin/accounts?pending=1")
+        == .Ok("https://beta-bridge.simplefin.org/simplefin/accounts?pending=1")
+
+    // Cross-origin, scheme downgrade, port change, protocol-relative, and credential injection are refused
+    assert resolve_same_origin_redirect(cur, "https://evil.example/simplefin/accounts").is_err()
+    assert resolve_same_origin_redirect(cur, "//evil.example/simplefin/accounts").is_err()
+    assert resolve_same_origin_redirect(cur, "http://beta-bridge.simplefin.org/simplefin/accounts").is_err()
+    assert resolve_same_origin_redirect(cur, "https://beta-bridge.simplefin.org:8443/simplefin/accounts").is_err()
+    assert resolve_same_origin_redirect(cur, "https://user:pass@beta-bridge.simplefin.org/simplefin/accounts").is_err()
+    assert resolve_same_origin_redirect(cur, "").is_err()
+
+    // Retry-After clamping and default fallback
+    assert parse_retry_after_ms(hdrs, 5000) == 7000
+    assert parse_retry_after_ms("Retry-After: 1\r\n", 5000) == 2000
+    assert parse_retry_after_ms("Retry-After: 90\r\n", 5000) == 30000
+    assert parse_retry_after_ms("Content-Type: application/json\r\n", 5000) == 5000
+    assert parse_retry_after_ms(hdrs, 0) == 0
+
+    // Error body scrubbing extracts messages and removes URLs/credentials and HTML
+    let msg_json = r#"{"errors":[],"accounts":[],"x-api-message":["Response not ready yet."]}"#
+    assert scrub_simplefin_error_body(std.bytes.of_str(msg_json)) == "Response not ready yet."
+    let err_json = r#"{"errlist":[{"code":"gen.api","msg":"Bad date range for https://user:secret@bridge.example/simplefin"}]}"#
+    let scrubbed = scrub_simplefin_error_body(std.bytes.of_str(err_json))
+    assert scrubbed == "Bad date range for"
+    assert !scrubbed.contains("secret")
+    assert scrub_simplefin_error_body(std.bytes.of_str("<html><body>502 Bad Gateway</body></html>")) == ""
+}
+
+

@@ -765,14 +765,15 @@ pub fn reconcile_batch(mut db: bsqlite.Database, batch: SyncBatch, now_s: i64) -
     move report
 }
 
-pub fn record_sync_failure(mut db: bsqlite.Database, provider: str, message: str, now_s: i64)
+pub fn record_sync_failure(mut db: bsqlite.Database, provider: str, message: str, started_at: i64, finished_at: i64)
     needs { std.sys.Fs } fails { bsqlite.Error } {
+    let end_ts = if finished_at >= started_at { finished_at } else { started_at }
     let _ = db.exec_params(
         "INSERT INTO sync_runs (provider, started_at, finished_at, status, accounts_seen, tx_added, tx_updated, error_message) VALUES (?, ?, ?, 'error', 0, 0, 0, ?)",
         [
             bsqlite.OwnedVal.text(provider),
-            bsqlite.OwnedVal.Int(now_s),
-            bsqlite.OwnedVal.Int(now_s),
+            bsqlite.OwnedVal.Int(started_at),
+            bsqlite.OwnedVal.Int(end_ts),
             bsqlite.OwnedVal.text(message),
         ],
     )?

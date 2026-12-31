@@ -73,10 +73,11 @@ static int retry(struct session *s, int rc) {
     struct pollfd p = {s->fd, error == SSL_ERROR_WANT_READ ? POLLIN : POLLOUT, 0};
     for (;;) {
         uint64_t now = now_ns();
-        if (now >= s->deadline) return -1;
+        if (now >= s->deadline) return -2;
         uint64_t ms = (s->deadline - now + 999999) / 1000000;
         int ready = poll(&p, 1, ms > INT_MAX ? INT_MAX : (int)ms);
         if (ready < 0 && errno == EINTR) continue;
+        if (ready == 0) return -2;
         return ready > 0 ? 1 : -1;
     }
 }
@@ -151,14 +152,15 @@ fail:
 
 int obol_ssl_read(uint64_t handle, unsigned char *dst, size_t n) {
     struct session *s = (struct session *)(uintptr_t)handle;
-    while (n && n <= INT_MAX && now_ns() < s->deadline) {
+    if (!n || n > INT_MAX) return -1;
+    while (now_ns() < s->deadline) {
         ERR_clear_error();
         int rc = SSL_read(s->ssl, dst, (int)n);
         if (rc > 0) return rc;
         int action = retry(s, rc);
         if (action != 1) return action;
     }
-    return -1;
+    return -2;
 }
 
 int obol_ssl_write(uint64_t handle, const unsigned char *data, size_t n) {
