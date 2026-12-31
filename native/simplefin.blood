@@ -451,6 +451,21 @@ pub fn parse_retry_after_ms(headers: str, default_ms: u64) -> u64 {
     default_ms
 }
 
+/// Computes the wait delay before following a SimpleFIN 307/308 redirect.
+/// Uses `Retry-After` when present, keeps `base_ms` after a long-held (>=15s) poll,
+/// and backs off progressively (up to 30s) when Bridge returns fast (<15s) 307s.
+pub fn redirect_backoff_ms(headers: str, base_ms: u64, hop: u64, request_elapsed_ms: u64) -> u64 {
+    if base_ms == 0u64 { return 0u64 }
+    if reply_header(headers, "Retry-After") is .Some(_) {
+        return parse_retry_after_ms(headers, base_ms)
+    }
+    if request_elapsed_ms >= 15000u64 {
+        return base_ms
+    }
+    let scaled = base_ms * (hop + 1u64)
+    if scaled > 30000u64 { 30000u64 } else { scaled }
+}
+
 priv fn push_scrubbed_text(mut out: str, text: str, max_len: u64) {
     for raw_tok in text.split(" ") {
         let cleaned = raw_tok.replace("\r", " ").replace("\n", " ").replace("\t", " ")
@@ -527,6 +542,7 @@ pub fn fetch_simplefin_slice(
     let budget_deadline = std.sys.Clock.now() + budget_ms * 1000000u64
     let hops: u64 = 0
     loop {
+        let req_started = std.sys.Clock.now()
         let reply = match https_request(.Get, url, basic_auth, "", timeout_ms, 16 * 1024 * 1024, extra_ca_pem, allow_private) {
             .Ok(r) => move r
             .Err(e) => return .Err(move e)
@@ -542,12 +558,13 @@ pub fn fetch_simplefin_slice(
             .Err(e) => return .Err(move e)
         }
         if hops >= max_redirects {
-            return .Err("SimpleFIN Bridge is still preparing account data after ${hops + 1} attempts (HTTP ${reply.status}); try syncing again in a minute")
+            return .Err("SimpleFIN Bridge is still preparing account data after ${hops + 1} attempts (HTTP ${reply.status}); check beta-bridge.simplefin.org or try again in a few minutes")
         }
-        let wait_ms = parse_retry_after_ms(reply.headers, retry_delay_ms)
         let now = std.sys.Clock.now()
+        let elapsed_ms = if now > req_started { (now - req_started) / 1000000u64 } else { 0u64 }
+        let wait_ms = redirect_backoff_ms(reply.headers, retry_delay_ms, hops, elapsed_ms)
         if now + wait_ms * 1000000u64 >= budget_deadline {
-            return .Err("SimpleFIN Bridge is still preparing account data (HTTP ${reply.status}); try syncing again in a minute")
+            return .Err("SimpleFIN Bridge is still preparing account data (HTTP ${reply.status}); check beta-bridge.simplefin.org or try again in a few minutes")
         }
         if wait_ms > 0u64 {
             std.sys.Clock.sleep(std.time.Duration { ns: (wait_ms * 1000000u64).to_i64() })
@@ -607,7 +624,7 @@ pub fn fetch_simplefin_batch_from_file(
 
     for (s_ts, e_ts) in slices {
         let req_url = "${access.base_url}/accounts?start-date=$s_ts&end-date=$e_ts&pending=1"
-        let reply = match fetch_simplefin_slice(req_url, access.basic_auth, 120000, 8, 5000, 300000, extra_ca_pem, allow_private) {
+        let reply = match fetch_simplefin_slice(req_url, access.basic_auth, 120000, 6, 5000, 300000, extra_ca_pem, allow_private) {
             .Ok(r) => move r
             .Err(e) => return .Err(move e)
         }

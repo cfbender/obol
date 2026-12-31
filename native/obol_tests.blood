@@ -1359,6 +1359,15 @@ test "simplefin redirect validation header lookup retry-after and error body scr
     assert parse_retry_after_ms("Content-Type: application/json\r\n", 5000) == 5000
     assert parse_retry_after_ms(hdrs, 0) == 0
 
+    // Progressive backoff on fast (<15s) 307s, fixed base delay on long-held (>=15s) polls
+    assert redirect_backoff_ms("Content-Type: application/json\r\n", 5000, 0, 500) == 5000
+    assert redirect_backoff_ms("Content-Type: application/json\r\n", 5000, 1, 500) == 10000
+    assert redirect_backoff_ms("Content-Type: application/json\r\n", 5000, 2, 500) == 15000
+    assert redirect_backoff_ms("Content-Type: application/json\r\n", 5000, 7, 500) == 30000
+    assert redirect_backoff_ms("Content-Type: application/json\r\n", 5000, 3, 45000) == 5000
+    assert redirect_backoff_ms(hdrs, 5000, 4, 500) == 7000
+    assert redirect_backoff_ms(hdrs, 0, 4, 500) == 0
+
     // Error body scrubbing extracts messages and removes URLs/credentials and HTML
     let msg_json = r#"{"errors":[],"accounts":[],"x-api-message":["Response not ready yet."]}"#
     assert scrub_simplefin_error_body(std.bytes.of_str(msg_json)) == "Response not ready yet."
