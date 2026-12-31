@@ -48,7 +48,7 @@ test "charts render valid svg for empty single and multi-point series" {
 test "reducer drives navigation filters inline category edit and split validation" {
     let s = AppState {}
     let boot = reduce_action(mut s, ActionInput { action: "init", path: "/", value: "corinth-obsidian" })
-    assert boot.requests.len() == 11
+    assert boot.requests.len() == 12
     assert boot.palette == "corinth-obsidian"
     assert boot.html.contains("Settings")
 
@@ -261,4 +261,78 @@ test "plan page edits budgets toggles rollover manages recurring and accounts sh
     assert h_save.requests.len() == 1
     assert h_save.requests[0].method == "POST"
     assert h_save.requests[0].path == "/api/v1/holdings"
+}
+
+test "ai settings validation save clear categorize and clean account labels" {
+    let s = AppState {}
+    let _ = reduce_action(mut s, ActionInput { action: "init", path: "/settings" })
+    let loaded = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "ai_settings",
+        ok: true,
+        payload: "{\"provider\":\"openrouter\",\"decision_model\":\"typesafe/jev-1.13\",\"has_api_key\":true,\"key_source\":\"saved\",\"auto_categorize_sync\":false,\"min_confidence_pct\":65,\"uncategorized_count\":4}",
+    })
+    assert loaded.html.contains("AI categorization")
+    assert loaded.html.contains("typesafe/jev-1.13")
+    assert loaded.html.contains("Categorize uncategorized (4)")
+    assert loaded.html.contains("Clear key")
+
+    // Invalid confidence blocks PUT request
+    let _ = reduce_action(mut s, ActionInput { action: "ai_min_confidence", value: "120" })
+    let bad = reduce_action(mut s, ActionInput { action: "save_ai_settings" })
+    assert bad.requests.is_empty()
+    assert bad.html.contains("from 0 to 100")
+
+    // Valid update emits PUT /api/v1/ai/settings
+    let _ = reduce_action(mut s, ActionInput { action: "ai_min_confidence", value: "70" })
+    let _ = reduce_action(mut s, ActionInput { action: "ai_api_key", value: "sk-or-v1-abc" })
+    let _ = reduce_action(mut s, ActionInput { action: "ai_auto_sync", flag: true })
+    let saved = reduce_action(mut s, ActionInput { action: "save_ai_settings" })
+    assert saved.requests.len() == 1
+    assert saved.requests[0].method == "PUT"
+    assert saved.requests[0].path == "/api/v1/ai/settings"
+    assert saved.requests[0].body.contains("\"min_confidence_pct\":70")
+    assert saved.requests[0].body.contains("\"auto_categorize_sync\":true")
+
+    // Receive save response, then test run & clear actions
+    let _ = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "ai_save",
+        ok: true,
+        payload: "{\"provider\":\"openrouter\",\"decision_model\":\"typesafe/jev-1.13\",\"has_api_key\":true,\"key_source\":\"saved\",\"auto_categorize_sync\":true,\"min_confidence_pct\":70,\"uncategorized_count\":4}",
+    })
+
+    // Run AI categorization emits POST /api/v1/ai/categorize
+    let run = reduce_action(mut s, ActionInput { action: "run_ai_categorize" })
+    assert run.requests.len() == 1
+    assert run.requests[0].method == "POST"
+    assert run.requests[0].path == "/api/v1/ai/categorize"
+    let _ = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "ai_categorize",
+        ok: true,
+        payload: "{\"model\":\"typesafe/jev-1.13\",\"evaluated\":4,\"categorized\":3,\"skipped_low_confidence\":1,\"skipped_uncategorized\":0,\"batches\":1}",
+    })
+
+    // Clear key emits PUT with clear_api_key
+    let clr = reduce_action(mut s, ActionInput { action: "clear_ai_key" })
+    assert clr.requests.len() == 1
+    assert clr.requests[0].method == "PUT"
+    assert clr.requests[0].body.contains("\"clear_api_key\":true")
+
+    // Transactions page shows Categorize with AI button when key + uncategorized exist
+    let nav_tx = reduce_action(mut s, ActionInput { action: "navigate", path: "/transactions" })
+    assert nav_tx.html.contains("Categorize with AI (4)")
+
+    // Accounts without an institution omit synthetic institution label
+    let _ = reduce_action(mut s, ActionInput { action: "navigate", path: "/accounts" })
+    let clean_acct = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "accounts",
+        ok: true,
+        payload: "{\"total_assets_cents\":100000,\"total_liabilities_cents\":0,\"net_worth_cents\":100000,\"accounts\":[{\"id\":1,\"institution_name\":\"\",\"display_name\":\"Checking\",\"account_type\":\"checking\",\"current_balance_cents\":100000,\"transaction_count\":1,\"snapshot_count\":1}]}",
+    })
+    assert clean_acct.html.contains("Checking")
+    assert !clean_acct.html.contains("Monarch Import")
+    assert !clean_acct.html.contains("· Checking")
 }

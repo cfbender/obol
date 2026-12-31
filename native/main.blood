@@ -11,10 +11,11 @@ Usage:
   obol simplefin-claim <access-url-file> [setup-token]
   obol sync <db> [--access-url-file PATH] [--days 30]
   obol rules-apply <db>
+  obol categorize <db> [--limit 100] [--openrouter-key-file PATH]
   obol summary <db>
   obol healthcheck [--port 8080]
   obol serve [db] [--host 127.0.0.1] [--port 8080] [--public-origin URL] [--static-dir DIR]
-                  [--simplefin-url-file PATH] [--sync-interval-hours 12]
+                  [--simplefin-url-file PATH] [--openrouter-key-file PATH] [--sync-interval-hours 12]
 "#
 }
 
@@ -264,6 +265,50 @@ priv fn cmd_rules_apply(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, s
     }
 }
 
+priv fn cmd_categorize(args: Vec<str>) -> u8 needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: obol categorize <db> [--limit 100] [--openrouter-key-file PATH]")
+        return 2
+    }
+    let db_path = args[1]
+    let limit: i64 = 100
+    let key_file = std.sys.Env.var("OBOL_OPENROUTER_KEY_FILE") ?? ""
+    let env_key = (std.sys.Env.var("OBOL_OPENROUTER_API_KEY") ?? "").trim()
+    let i = 2u64
+    while i < args.len() {
+        if args[i] == "--limit" && i + 1 < args.len() {
+            limit = (try std.num.parse_i64(args[i + 1])).ok() ?? 100
+            i = i + 2
+        } else if args[i] == "--openrouter-key-file" && i + 1 < args.len() {
+            key_file = args[i + 1].clone()
+            i = i + 2
+        } else {
+            std.sys.Stdio.eprintln("Unknown flag: ${args[i]}")
+            return 2
+        }
+    }
+    let now_s = now_unix_s()
+    let db_res = try open_db(db_path, now_s)
+    let .Ok(db) = move db_res else {
+        std.sys.Stdio.eprintln("Failed to open database: $db_path")
+        return 1
+    }
+    defer db.close()
+
+    match categorize_transactions_with_jev(mut db, db_path, key_file, env_key, limit, now_s, "", "", false) {
+        .Ok(rep) => {
+            std.sys.Stdio.write_out(
+                "AI categorization (${rep.model}): evaluated=${rep.evaluated} categorized=${rep.categorized} low_confidence=${rep.skipped_low_confidence} uncategorized=${rep.skipped_uncategorized} batches=${rep.batches}\n",
+            )?
+            0
+        }
+        .Err(msg) => {
+            std.sys.Stdio.eprintln("AI categorization failed: $msg")
+            1
+        }
+    }
+}
+
 priv fn cmd_summary(db_path: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError } {
     let db_res = try open_db(db_path, now_unix_s())
     let .Ok(db) = move db_res else {
@@ -333,6 +378,8 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { OpenSSL, std.sys.Fs, std.sys.Net
     let public_origin = std.sys.Env.var("OBOL_PUBLIC_URL") ?? ""
     let static_dir = std.sys.Env.var("OBOL_STATIC_DIR") ?? "./wasm/dist"
     let simplefin_url_file = std.sys.Env.var("OBOL_SIMPLEFIN_URL_FILE") ?? ""
+    let openrouter_key_file = std.sys.Env.var("OBOL_OPENROUTER_KEY_FILE") ?? ""
+    let openrouter_env_key = (std.sys.Env.var("OBOL_OPENROUTER_API_KEY") ?? "").trim()
     let sync_interval_hours = (try std.num.parse_u64(std.sys.Env.var("OBOL_SYNC_INTERVAL_HOURS") ?? "12")).ok() ?? 12u64
     let i = 1u64
     if i < args.len() && !args[i].starts_with("--") {
@@ -360,6 +407,9 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { OpenSSL, std.sys.Fs, std.sys.Net
         } else if args[i] == "--simplefin-url-file" && i + 1 < args.len() {
             simplefin_url_file = args[i + 1].clone()
             i = i + 2
+        } else if args[i] == "--openrouter-key-file" && i + 1 < args.len() {
+            openrouter_key_file = args[i + 1].clone()
+            i = i + 2
         } else if args[i] == "--sync-interval-hours" && i + 1 < args.len() {
             sync_interval_hours = (try std.num.parse_u64(args[i + 1])).ok() ?? 12u64
             i = i + 2
@@ -372,7 +422,19 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { OpenSSL, std.sys.Fs, std.sys.Net
         std.sys.Stdio.eprintln("Usage: obol serve <db> (or set OBOL_DB_PATH)")
         return 2
     }
-    run_server(db_path, host, port, public_origin, static_dir, simplefin_url_file, sync_interval_hours)?
+    run_server(
+        ServerConfig {
+            db_path: move db_path,
+            allowed_origin: move public_origin,
+            static_dir: move static_dir,
+            simplefin_url_file: move simplefin_url_file,
+            openrouter_key_file: move openrouter_key_file,
+            openrouter_env_key: move openrouter_env_key,
+        },
+        host,
+        port,
+        sync_interval_hours,
+    )?
 }
 
 pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
@@ -409,6 +471,9 @@ pub fn main() -> u8 needs { std.sys.Host } fails { std.sys.IoError } {
         if args[0] == "rules-apply" {
             if args.len() != 2 { std.sys.Stdio.eprintln("Usage: obol rules-apply <db>"); return 2 }
             return cmd_rules_apply(args[1])?
+        }
+        if args[0] == "categorize" {
+            return cmd_categorize(args)?
         }
         if args[0] == "summary" {
             if args.len() != 2 { std.sys.Stdio.eprintln("Usage: obol summary <db>"); return 2 }

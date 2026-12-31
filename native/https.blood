@@ -65,6 +65,15 @@ pub fn resolve_approved_ips(host: str, deadline: u64, allow_private: bool) -> Re
     .Ok(move approved)
 }
 
+pub struct HttpsOptions {
+    pub auth_header: str = "",
+    pub extra_headers: str = "",
+    pub extra_ca_pem: str = "",
+    pub timeout_ms: u64 = 30000,
+    pub max_bytes: u64 = 2097152,
+    pub allow_private: bool = false,
+}
+
 /// Performs one verified HTTPS/1.1 request pinned to SSRF-validated IP addresses.
 pub fn https_request(
     method: http.Method,
@@ -75,6 +84,27 @@ pub fn https_request(
     max_bytes: u64,
     extra_ca_pem: str,
     allow_private: bool,
+) -> Result<HttpReply, str> needs { OpenSSL, std.sys.Net, std.sys.Clock } {
+    https_send(
+        method,
+        url_str,
+        body_text,
+        HttpsOptions {
+            auth_header: auth_header.clone(),
+            extra_ca_pem: extra_ca_pem.clone(),
+            timeout_ms,
+            max_bytes,
+            allow_private,
+        },
+    )
+}
+
+/// Performs one verified HTTPS/1.1 request with structured options and extra headers.
+pub fn https_send(
+    method: http.Method,
+    url_str: str,
+    body_text: str,
+    opts: HttpsOptions,
 ) -> Result<HttpReply, str> needs { OpenSSL, std.sys.Net, std.sys.Clock } {
     if url_str.contains("#") || url_str.contains("\\") {
         return .Err("invalid characters in URL")
@@ -89,15 +119,18 @@ pub fn https_request(
         return .Err("URL authority must not contain credentials in request target")
     }
 
-    let deadline = std.sys.Clock.now() + timeout_ms * 1000000
-    let ips = match resolve_approved_ips(url.host, deadline, allow_private) {
+    let deadline = std.sys.Clock.now() + opts.timeout_ms * 1000000
+    let ips = match resolve_approved_ips(url.host, deadline, opts.allow_private) {
         .Ok(list) => move list
         .Err(msg) => return .Err(move msg)
     }
 
     let headers = "User-Agent: obol/0.1\r\n"
-    if !auth_header.is_empty() {
-        headers.push("Authorization: $auth_header\r\n")
+    if !opts.auth_header.is_empty() {
+        headers.push("Authorization: ${opts.auth_header}\r\n")
+    }
+    if !opts.extra_headers.is_empty() {
+        headers.push(opts.extra_headers)
     }
     let .Some(head) = (try http.format_request_head(method, url, "application/json, text/plain;q=0.9", headers, body_text.len(), false)).ok() else {
         return .Err("failed to format HTTP request")
@@ -126,7 +159,7 @@ pub fn https_request(
         let session = OpenSSL.start(
             raw,
             std.bytes.of_str(host_for_tls),
-            std.bytes.of_str(extra_ca_pem),
+            std.bytes.of_str(opts.extra_ca_pem),
             deadline - now2,
         )
         if session == 0 { continue }
@@ -138,7 +171,7 @@ pub fn https_request(
         if !body_text.is_empty() && OpenSSL.write(session, std.bytes.of_str(body_text)) != 1 {
             return .Err("failed writing HTTPS request body")
         }
-        return read_https_response(session, method is .Head, max_bytes)
+        return read_https_response(session, method is .Head, opts.max_bytes)
     }
     .Err("could not connect over verified TLS to $host_for_tls")
 }

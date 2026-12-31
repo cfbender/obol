@@ -273,6 +273,45 @@ pub struct RulesApplyView {
 }
 
 @derive(std.Json)
+pub struct AiSettingsView {
+    pub provider: str = "openrouter",
+    pub decision_model: str = "typesafe/jev-1.13",
+    pub has_api_key: bool = false,
+    pub key_source: str = "",
+    pub auto_categorize_sync: bool = false,
+    pub min_confidence_pct: i64 = 65,
+    pub uncategorized_count: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct AiSettingsSavePayload {
+    pub decision_model: Option<str> = .None,
+    pub api_key: Option<str> = .None,
+    pub clear_api_key: bool = false,
+    pub auto_categorize_sync: Option<bool> = .None,
+    pub min_confidence_pct: Option<i64> = .None,
+}
+
+@derive(std.Json)
+pub struct AiCategorizeReportView {
+    pub model: str = "",
+    pub evaluated: i64 = 0,
+    pub categorized: i64 = 0,
+    pub skipped_low_confidence: i64 = 0,
+    pub skipped_uncategorized: i64 = 0,
+    pub batches: i64 = 0,
+}
+
+pub struct AiSettingsDraft {
+    pub api_key: str = "",
+    pub decision_model: str = "typesafe/jev-1.13",
+    pub min_confidence_text: str = "65",
+    pub auto_categorize_sync: bool = false,
+    pub saving: bool = false,
+    pub error: str = "",
+}
+
+@derive(std.Json)
 pub struct BudgetCategoryView {
     pub category_id: i64 = 0,
     pub group_name: str = "",
@@ -426,6 +465,9 @@ pub struct AppState {
     pub rule_draft: RuleDraft = RuleDraft {},
     pub syncing: bool = false,
     pub importing: bool = false,
+    pub ai_settings: AiSettingsView = AiSettingsView {},
+    pub ai_draft: AiSettingsDraft = AiSettingsDraft {},
+    pub ai_categorizing: bool = false,
     pub monarch_bal_account: str = "",
     pub monarch_bal_negate: bool = false,
     pub budget_month: str = "",
@@ -454,6 +496,7 @@ pub struct AppState {
     pub budgets_error: str = "",
     pub recurring_error: str = "",
     pub holdings_error: str = "",
+    pub ai_error: str = "",
 }
 
 priv fn normalize_route(path: str) -> str {
@@ -565,6 +608,7 @@ priv fn queue_initial_fetches(s: AppState, mut f: FrameOutput) {
     f.requests.push(HttpCommand { kind: "budgets", method: "GET", path: move b_path })
     f.requests.push(HttpCommand { kind: "recurring", method: "GET", path: "/api/v1/recurring" })
     f.requests.push(HttpCommand { kind: "holdings", method: "GET", path: "/api/v1/holdings" })
+    f.requests.push(HttpCommand { kind: "ai_settings", method: "GET", path: "/api/v1/ai/settings" })
     queue_tx_fetch(s, mut f)
 }
 
@@ -666,8 +710,13 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
         } else if a.kind == "holdings" {
             s.holdings_error = move msg
             s.loaded = true
+        } else if a.kind == "ai_settings" {
+            s.ai_error = move msg
+            s.loaded = true
         } else {
             if a.kind == "sync_run" { s.syncing = false }
+            if a.kind == "ai_save" { s.ai_draft.saving = false }
+            if a.kind == "ai_categorize" { s.ai_categorizing = false }
             if a.kind == "paypal_import" || a.kind == "monarch_tx_import" || a.kind == "monarch_balances_import" {
                 s.importing = false
             }
@@ -841,6 +890,35 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
             s.flash_error = false
             queue_initial_fetches(s, mut f)
         }
+    } else if a.kind == "ai_settings" || a.kind == "ai_save" {
+        s.ai_draft.saving = false
+        if (try std.json.decode<AiSettingsView>(a.payload)).ok() is .Some(v) {
+            s.ai_draft.decision_model = v.decision_model.clone()
+            s.ai_draft.min_confidence_text = "${v.min_confidence_pct}"
+            s.ai_draft.auto_categorize_sync = v.auto_categorize_sync
+            s.ai_draft.error = ""
+            if a.kind == "ai_save" {
+                s.ai_draft.api_key = ""
+                s.flash = "AI categorization settings saved"
+                s.flash_error = false
+            }
+            s.ai_settings = move v
+            s.ai_error = ""
+        } else {
+            s.ai_error = "Could not parse AI settings"
+        }
+        s.loaded = true
+    } else if a.kind == "ai_categorize" {
+        s.ai_categorizing = false
+        if (try std.json.decode<AiCategorizeReportView>(a.payload)).ok() is .Some(rep) {
+            s.flash = if rep.evaluated == 0 {
+                "No uncategorized transactions left to categorize"
+            } else {
+                "AI categorized ${rep.categorized} of ${rep.evaluated} transactions (${rep.model})"
+            }
+            s.flash_error = false
+            queue_initial_fetches(s, mut f)
+        }
     } else if a.kind == "rule_create" {
         s.rule_draft = RuleDraft {}
         s.flash = "Rule added"
@@ -954,6 +1032,11 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
         if !s.holdings_error.is_empty() {
             s.holdings_error = ""
             f.requests.push(HttpCommand { kind: "holdings", method: "GET", path: "/api/v1/holdings" })
+            queued = true
+        }
+        if !s.ai_error.is_empty() {
+            s.ai_error = ""
+            f.requests.push(HttpCommand { kind: "ai_settings", method: "GET", path: "/api/v1/ai/settings" })
             queued = true
         }
         if !queued {
@@ -1146,6 +1229,61 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
                     account_name: s.monarch_bal_account.trim(),
                     negate: s.monarch_bal_negate,
                 }),
+            })
+        }
+    } else if a.action == "ai_api_key" {
+        s.ai_draft.api_key = a.value.clone()
+    } else if a.action == "ai_decision_model" {
+        s.ai_draft.decision_model = a.value.clone()
+    } else if a.action == "ai_min_confidence" {
+        s.ai_draft.min_confidence_text = a.value.clone()
+    } else if a.action == "ai_auto_sync" {
+        s.ai_draft.auto_categorize_sync = a.flag
+    } else if a.action == "save_ai_settings" {
+        if !s.ai_draft.saving {
+            let conf = (try std.num.parse_i64(s.ai_draft.min_confidence_text.trim())).ok() ?? -1
+            if conf < 0 || conf > 100 {
+                s.ai_draft.error = "Minimum confidence must be a number from 0 to 100"
+            } else {
+                s.ai_draft.error = ""
+                s.ai_draft.saving = true
+                let trimmed_key = s.ai_draft.api_key.trim()
+                let key_opt: Option<str> = if trimmed_key.is_empty() { .None } else { .Some(trimmed_key) }
+                f.requests.push(HttpCommand {
+                    kind: "ai_save",
+                    method: "PUT",
+                    path: "/api/v1/ai/settings",
+                    body: std.json.encode(AiSettingsSavePayload {
+                        decision_model: .Some(s.ai_draft.decision_model.trim()),
+                        api_key: move key_opt,
+                        clear_api_key: false,
+                        auto_categorize_sync: .Some(s.ai_draft.auto_categorize_sync),
+                        min_confidence_pct: .Some(conf),
+                    }),
+                })
+            }
+        }
+    } else if a.action == "clear_ai_key" {
+        if !s.ai_draft.saving {
+            s.ai_draft.saving = true
+            s.ai_draft.api_key = ""
+            f.requests.push(HttpCommand {
+                kind: "ai_save",
+                method: "PUT",
+                path: "/api/v1/ai/settings",
+                body: std.json.encode(AiSettingsSavePayload {
+                    clear_api_key: true,
+                }),
+            })
+        }
+    } else if a.action == "run_ai_categorize" {
+        if !s.ai_categorizing && s.ai_settings.has_api_key {
+            s.ai_categorizing = true
+            f.requests.push(HttpCommand {
+                kind: "ai_categorize",
+                method: "POST",
+                path: "/api/v1/ai/categorize",
+                body: "{\"limit\":100}",
             })
         }
     } else if a.action == "rule_priority" {

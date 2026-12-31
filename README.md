@@ -28,14 +28,18 @@ blood build obol.main --release -o obol
 ./obol simplefin-claim ./simplefin.url "$SIMPLEFIN_SETUP_TOKEN"
 ./obol sync ./obol.db --access-url-file ./simplefin.url --days 30
 
-# Start web UI + API (optional automatic 12h SimpleFIN sync loop)
+# Categorize uncategorized transactions with OpenRouter Decisions (Jev by default)
+./obol categorize ./obol.db --openrouter-key-file ./openrouter.key --limit 100
+
+# Start web UI + API (optional automatic 12h SimpleFIN sync loop and OpenRouter AI key)
 ./obol serve ./obol.db --host 127.0.0.1 --port 8080 \
   --static-dir ./wasm/dist \
   --simplefin-url-file ./simplefin.url \
+  --openrouter-key-file ./openrouter.key \
   --sync-interval-hours 12
 ```
 
-Open `http://127.0.0.1:8080/` for the Blood-to-Wasm ledger (Ledger, Accounts & holdings, Transactions, Plan, and Settings with Appearance, Monarch/PayPal CSV import, SimpleFIN sync, and auto-categorization rules).
+Open `http://127.0.0.1:8080/` for the Blood-to-Wasm ledger (Ledger, Accounts & holdings, Transactions, Plan, and Settings with Appearance, Monarch/PayPal CSV import, SimpleFIN sync, OpenRouter AI categorization, and auto-categorization rules). You can also enter and save an OpenRouter API key directly on `/settings` (stored `0600` alongside `obol.db`), or pass `OBOL_OPENROUTER_API_KEY` / `OBOL_OPENROUTER_KEY_FILE`.
 
 For per-account Monarch balance exports where credit card or loan debt is listed as a positive number:
 
@@ -79,3 +83,4 @@ docker compose -f deploy/compose.yaml up -d
 - `POST /api/v1/imports/monarch/balances` (`{ "csv": "...", "account_name": "", "negate": false }`; requires `X-Obol-Client: web`)
 - `POST /api/v1/imports/paypal` (`{ "csv": "...", "account_name": "PayPal" }`; requires `X-Obol-Client: web`)
 - `GET /api/v1/rules`, `POST /api/v1/rules`, `DELETE /api/v1/rules/{id}`, `POST /api/v1/rules/apply` (mutations require `X-Obol-Client: web`)
+- `GET /api/v1/ai/settings`, `PUT /api/v1/ai/settings`, `POST /api/v1/ai/categorize` (OpenRouter Decisions categorization, default `typesafe/jev-1.13`; mutations require `X-Obol-Client: web`)

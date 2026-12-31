@@ -285,8 +285,9 @@ priv fn render_account_group(accounts: Vec<AccountSummary>, title: str) -> str {
         let tx_word = if a.transaction_count == 1 { "entry" } else { "entries" }
         let snap_word = if a.snapshot_count == 1 { "snapshot" } else { "snapshots" }
         let type_lbl = format_account_type(a.account_type)
+        let sub_lbl = if a.institution_name.is_empty() { type_lbl.clone() } else { "${a.institution_name}, $type_lbl" }
         out.push("<button type=\"button\" class=\"acct-row\" data-action=\"open_account\" data-tx=\"${a.id}\">")
-        out.push("<div><div class=\"acct-name\">${escape_html(a.display_name)}</div><div class=\"acct-inst\">${escape_html(a.institution_name)}, ${escape_html(type_lbl)}</div></div>")
+        out.push("<div><div class=\"acct-name\">${escape_html(a.display_name)}</div><div class=\"acct-inst\">${escape_html(sub_lbl)}</div></div>")
         out.push("<div class=\"acct-activity num\"><span>${a.transaction_count} $tx_word</span><span>${a.snapshot_count} $snap_word</span></div>")
         out.push("<div class=\"$bal_cls\">${escape_html(format_usd(a.current_balance_cents))}</div>")
         out.push("</button>")
@@ -310,7 +311,7 @@ priv fn render_accounts(s: AppState) -> str {
     out.push("</div></section>")
 
     if s.accounts.accounts.is_empty() {
-        out.push("<div class=\"state-block\"><div class=\"state-msg\">No accounts imported yet. Import a Monarch transactions or balances CSV in Settings to populate your balance sheet.</div><a href=\"/settings\" class=\"btn-subtle\" data-nav=\"/settings\">Import data</a></div>")
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">No accounts yet. Add a bank connection or import a CSV in Settings to populate your balance sheet.</div><a href=\"/settings\" class=\"btn-subtle\" data-nav=\"/settings\">Open settings</a></div>")
         return out
     }
     out.push("<div class=\"acct-groups\">")
@@ -360,24 +361,25 @@ priv fn render_holdings_section(s: AppState) -> str {
     } else if s.holdings.holdings.is_empty() {
         out.push("<div class=\"state-block\"><div class=\"state-msg\">No holdings recorded yet. Add positions above to track brokerage, retirement, and HSA allocations alongside account balances.</div></div>")
     } else {
-        out.push("<div class=\"table-wrap\"><table class=\"tx-table\"><thead><tr><th>Security</th><th class=\"acct-col\">Account</th><th class=\"num-col acct-col\">Shares</th><th class=\"num-col acct-col\">Price</th><th class=\"num-col\">Value</th><th class=\"num-col\">Gain</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
+        out.push("<div class=\"table-wrap\"><table class=\"tx-table holdings-table\"><thead><tr><th>Security</th><th class=\"acct-col\">Account</th><th class=\"num-col acct-col\">Shares</th><th class=\"num-col acct-col\">Price</th><th class=\"num-col\">Value</th><th class=\"num-col\">Gain</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
         for h in s.holdings.holdings {
             let gain_cell = if h.gain_cents is .Some(g) {
-                let gcls = if g > 0 { "tx-amt num pos" } else if g < 0 { "tx-amt num neg" } else { "tx-amt num" }
+                let gcls = if g > 0 { "tx-amt num pos hold-gain" } else if g < 0 { "tx-amt num neg hold-gain" } else { "tx-amt num hold-gain" }
                 "<td class=\"$gcls\">${escape_html(format_usd_signed(g))}</td>"
             } else {
-                "<td class=\"tx-amt num muted-cell\">&mdash;</td>"
+                "<td class=\"tx-amt num muted-cell hold-gain\">&mdash;</td>"
             }
             out.push("<tr class=\"tx-row\" data-key=\"hold-${h.id}\">")
-            out.push("<td class=\"tx-merchant\"><div class=\"merchant-main\">${escape_html(h.symbol)}</div>")
+            out.push("<td class=\"tx-merchant hold-sec\"><div class=\"merchant-main\">${escape_html(h.symbol)}</div>")
             if !h.name.is_empty() {
                 out.push("<div class=\"merchant-note\">${escape_html(h.name)}</div>")
             }
+            out.push("<div class=\"mobile-meta num\">${escape_html(h.account_name)} · ${escape_html(format_shares(h.quantity_micros))} @ ${escape_html(format_usd(h.price_cents))}</div>")
             out.push("</td>")
             out.push("<td class=\"tx-acct\">${escape_html(h.account_name)}</td>")
             out.push("<td class=\"tx-amt num tx-acct\">${escape_html(format_shares(h.quantity_micros))}</td>")
             out.push("<td class=\"tx-amt num tx-acct\">${escape_html(format_usd(h.price_cents))}</td>")
-            out.push("<td class=\"tx-amt num\">${escape_html(format_usd(h.value_cents))}</td>")
+            out.push("<td class=\"tx-amt num hold-val\">${escape_html(format_usd(h.value_cents))}</td>")
             out.push(gain_cell)
             out.push("<td class=\"tx-actions\"><button type=\"button\" class=\"btn-subtle\" data-action=\"delete_holding\" data-tx=\"${h.id}\">Remove</button></td>")
             out.push("</tr>")
@@ -450,7 +452,13 @@ priv fn render_transactions(s: AppState) -> str {
     let rev_pressed = if s.filter_review_only { "true" } else { "false" }
 
     let out = "<section class=\"ledger-section\">"
-    out.push("<div class=\"page-head\"><h1 class=\"page-title\">Transactions</h1><span class=\"section-meta num\">${s.transactions.total} entries</span></div>")
+    out.push("<div class=\"page-head\"><h1 class=\"page-title\">Transactions</h1><div class=\"field-actions\"><span class=\"section-meta num\">${s.transactions.total} entries</span>")
+    if s.ai_settings.has_api_key && s.ai_settings.uncategorized_count > 0 {
+        let ai_dis = if s.ai_categorizing { " disabled" } else { "" }
+        let ai_lbl = if s.ai_categorizing { "Categorizing..." } else { "Categorize with AI (${s.ai_settings.uncategorized_count})" }
+        out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"run_ai_categorize\"$ai_dis>$ai_lbl</button>")
+    }
+    out.push("</div></div>")
 
     out.push("<div class=\"toolbar\" role=\"search\" aria-label=\"Filter transactions\">")
     out.push("<input type=\"search\" class=\"search-input\" aria-label=\"Search transactions\" placeholder=\"Search merchants, statements, or notes\" data-input=\"set_search\" value=\"${escape_html(s.filter_search)}\"/>")
@@ -485,13 +493,13 @@ priv fn render_transactions(s: AppState) -> str {
         return out
     }
 
-    out.push("<div class=\"table-wrap\"><table class=\"tx-table\"><thead><tr><th>Date</th><th>Merchant</th><th class=\"acct-col\">Account</th><th>Category</th><th class=\"num\">Amount</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
+    out.push("<div class=\"table-wrap\"><table class=\"tx-table tx-journal-table\"><thead><tr><th>Date</th><th>Merchant</th><th class=\"acct-col\">Account</th><th>Category</th><th class=\"num\">Amount</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
     for t in s.transactions.transactions {
         let amt_cls = if t.amount_cents > 0 { "num pos" } else { "num" }
         let editing = s.editor is .Some(ed) && ed.tx_id == t.id
         let row_cls = if editing { "tx-row is-editing" } else { "tx-row" }
         out.push("<tr class=\"$row_cls\" data-key=\"tx-${t.id}\">")
-        out.push("<td class=\"tx-date num\">${escape_html(format_short_date(t.date))}</td>")
+        out.push("<td class=\"tx-date num\">${escape_html(format_short_date(t.date))}<span class=\"tx-mobile-acct\"> · ${escape_html(t.account_name)}</span></td>")
         out.push("<td class=\"tx-merch-cell\"><div class=\"tx-merchant\">${escape_html(t.merchant_name)}")
         if !t.splits.is_empty() {
             out.push("<span class=\"status-tag status-split\">${t.splits.len()} splits</span>")
@@ -542,7 +550,7 @@ priv fn format_provider_name(p: str) -> str {
     if p == "simplefin" { return "SimpleFIN" }
     if p == "snaptrade" { return "SnapTrade" }
     if p == "plaid" { return "Plaid" }
-    "CSV / Manual"
+    "Manual"
 }
 
 priv fn format_inst_status(st: str) -> str {
@@ -646,6 +654,53 @@ priv fn render_settings_page(s: AppState) -> str {
     }
     out.push("</div>")
 
+    // AI categorization section (OpenRouter / Jev decision model)
+    let ai_status_lbl = if s.ai_settings.has_api_key {
+        if s.ai_settings.key_source == "env" { "OpenRouter · Env key active" }
+        else if s.ai_settings.key_source == "file" { "OpenRouter · Secret file active" }
+        else { "OpenRouter · Key saved" }
+    } else {
+        "OpenRouter · Key not set"
+    }
+    let key_ph = if s.ai_settings.has_api_key { "Saved (enter new key to replace)" } else { "sk-or-v1-..." }
+    let auto_chk = if s.ai_draft.auto_categorize_sync { " checked" } else { "" }
+    let save_ai_dis = if s.ai_draft.saving { " disabled" } else { "" }
+    let save_ai_lbl = if s.ai_draft.saving { "Saving..." } else { "Save AI settings" }
+    let cat_dis = if !s.ai_settings.has_api_key || s.ai_settings.uncategorized_count == 0 || s.ai_categorizing { " disabled" } else { "" }
+    let cat_lbl = if s.ai_categorizing {
+        "Categorizing..."
+    } else if s.ai_settings.uncategorized_count > 0 {
+        "Categorize uncategorized (${s.ai_settings.uncategorized_count})"
+    } else {
+        "All transactions categorized"
+    }
+
+    out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">AI categorization</h2><span class=\"section-meta\">$ai_status_lbl</span></div>")
+    if !s.ai_error.is_empty() {
+        out.push(render_error_block("Could not load AI settings", s.ai_error))
+    } else {
+        if !s.ai_draft.error.is_empty() {
+            out.push("<div class=\"editor-err\" role=\"alert\">${escape_html(s.ai_draft.error)}</div>")
+        }
+        out.push("<div class=\"ai-panel\">")
+        out.push("<div class=\"state-msg\">Uses an OpenRouter decision model (Jev by default) with your existing category merchant examples to categorize uncategorized transactions. Manually categorized rows stay locked.</div>")
+        out.push("<div class=\"ai-form\">")
+        out.push("<label class=\"field\"><span>OpenRouter API key</span><input type=\"password\" autocomplete=\"off\" data-input=\"ai_api_key\" value=\"${escape_html(s.ai_draft.api_key)}\" placeholder=\"$key_ph\"/></label>")
+        out.push("<label class=\"field\"><span>Decision model</span><input type=\"text\" data-input=\"ai_decision_model\" value=\"${escape_html(s.ai_draft.decision_model)}\" placeholder=\"typesafe/jev-1.13\"/></label>")
+        out.push("<label class=\"field\"><span>Min confidence (%)</span><input type=\"text\" inputmode=\"numeric\" class=\"num\" data-input=\"ai_min_confidence\" value=\"${escape_html(s.ai_draft.min_confidence_text)}\" placeholder=\"65\"/></label>")
+        out.push("</div>")
+        out.push("<div class=\"ai-foot\">")
+        out.push("<label class=\"rollover-toggle import-check\"><input type=\"checkbox\" data-change=\"ai_auto_sync\"$auto_chk/><span>Auto-categorize after bank sync</span></label>")
+        out.push("<div class=\"field-actions\">")
+        if s.ai_settings.key_source == "saved" {
+            out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"clear_ai_key\"$save_ai_dis>Clear key</button>")
+        }
+        out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"run_ai_categorize\"$cat_dis>$cat_lbl</button>")
+        out.push("<button type=\"button\" class=\"btn-primary\" data-action=\"save_ai_settings\"$save_ai_dis>$save_ai_lbl</button>")
+        out.push("</div></div></div>")
+    }
+    out.push("</div>")
+
     // Auto-categorization rules section
     out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">Auto-categorization rules</h2>")
     out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"apply_rules\">Apply rules to ledger</button></div>")
@@ -673,7 +728,7 @@ priv fn render_settings_page(s: AppState) -> str {
     } else if s.rules.rules.is_empty() {
         out.push("<div class=\"state-block\"><div class=\"state-msg\">No rules defined yet. Add a rule above to automatically rename and categorize incoming transactions.</div></div>")
     } else {
-        out.push("<div class=\"table-wrap\"><table class=\"tx-table\"><thead><tr><th>Priority</th><th>Match</th><th>Action</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
+        out.push("<div class=\"table-wrap\"><table class=\"tx-table rules-table\"><thead><tr><th>Priority</th><th>Match</th><th>Action</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
         for r in s.rules.rules {
             let match_txt = ""
             if !r.match_merchant_contains.is_empty() {
@@ -803,11 +858,12 @@ priv fn render_plan_page(s: AppState) -> str {
             if !row.group_name.is_empty() {
                 out.push("<div class=\"merchant-note\">${escape_html(row.group_name)}</div>")
             }
+            out.push("<div class=\"mobile-meta num\">Spent ${escape_html(format_usd(row.actual_cents))}</div>")
             out.push("<div class=\"budget-bar\" aria-hidden=\"true\"><div class=\"$fill_cls\" style=\"width:${pct}%\"></div></div></td>")
-            out.push("<td class=\"tx-amt\"><input type=\"text\" inputmode=\"decimal\" class=\"budget-input num\" data-change=\"set_budget_amount\" data-tx=\"${row.category_id}\" aria-label=\"Planned budget for ${escape_html(row.category_name)}\" value=\"${escape_html(format_input_dollars(row.planned_cents))}\"/></td>")
+            out.push("<td class=\"tx-amt budget-plan-cell\"><input type=\"text\" inputmode=\"decimal\" class=\"budget-input num\" data-change=\"set_budget_amount\" data-tx=\"${row.category_id}\" aria-label=\"Planned budget for ${escape_html(row.category_name)}\" value=\"${escape_html(format_input_dollars(row.planned_cents))}\"/></td>")
             out.push("<td class=\"tx-amt num tx-acct\">${escape_html(roll_txt)}</td>")
             out.push("<td class=\"tx-amt num tx-acct\">${escape_html(format_usd(row.actual_cents))}</td>")
-            out.push("<td class=\"$r_cls\">${escape_html(format_usd(row.remaining_cents))}</td>")
+            out.push("<td class=\"$r_cls budget-rem-cell\">${escape_html(format_usd(row.remaining_cents))}</td>")
             if is_income {
                 out.push("<td class=\"tx-actions muted-cell\">&mdash;</td>")
             } else {
@@ -857,7 +913,7 @@ priv fn render_plan_page(s: AppState) -> str {
         }
         if !s.recurring.items.is_empty() {
             out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h3 class=\"section-title\">Tracked series</h3></div>")
-            out.push("<div class=\"table-wrap\"><table class=\"tx-table\"><thead><tr><th>Item</th><th class=\"acct-col\">Cadence</th><th>Next due</th><th class=\"num-col\">Expected</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
+            out.push("<div class=\"table-wrap\"><table class=\"tx-table recurring-table\"><thead><tr><th>Item</th><th class=\"acct-col\">Cadence</th><th>Next due</th><th class=\"num-col\">Expected</th><th class=\"actions-col\">Actions</th></tr></thead><tbody>")
             for item in s.recurring.items {
                 let i_cls = if item.expected_cents > 0 { "tx-amt num pos" } else { "tx-amt num" }
                 out.push("<tr class=\"tx-row\" data-key=\"rec-${item.id}\">")

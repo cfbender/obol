@@ -227,6 +227,8 @@ pub struct ServerConfig {
     pub allowed_origin: str,
     pub static_dir: str,
     pub simplefin_url_file: str = "",
+    pub openrouter_key_file: str = "",
+    pub openrouter_env_key: str = "",
 }
 
 pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock } {
@@ -268,6 +270,9 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
         b.add(.Get, "/api/v1/holdings", 36)?
         b.add(.Post, "/api/v1/holdings", 37)?
         b.add(.Delete, "/api/v1/holdings/{id}", 38)?
+        b.add(.Get, "/api/v1/ai/settings", 39)?
+        b.add(.Put, "/api/v1/ai/settings", 40)?
+        b.add(.Post, "/api/v1/ai/categorize", 41)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -360,7 +365,25 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
                 30
             }
             return match sync_simplefin_from_file(mut db, cfg.simplefin_url_file, days, now_s, "", false) {
-                .Ok(rep) => http.Response.json(200, rep)
+                .Ok(rep) => {
+                    let ai_opt: Option<AiSettingsResponse> = try get_ai_settings(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key)
+                    if ai_opt is .Some(ai) {
+                        if ai.auto_categorize_sync && ai.has_api_key && ai.uncategorized_count > 0 {
+                            let _ = categorize_transactions_with_jev(
+                                mut db,
+                                cfg.db_path,
+                                cfg.openrouter_key_file,
+                                cfg.openrouter_env_key,
+                                100,
+                                now_s,
+                                "",
+                                "",
+                                false,
+                            )
+                        }
+                    }
+                    http.Response.json(200, rep)
+                }
                 .Err(msg) => http.Response.json(502, ApiError { error: move msg })
             }
         }
@@ -547,6 +570,47 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
                 .Err(_) => http.Response.json(500, ApiError { error: "failed to delete holding" })
             }
         }
+        if route_id == 39u32 {
+            let res: Option<AiSettingsResponse> = try get_ai_settings(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key)
+            return match res {
+                .Some(v) => http.Response.json(200, v)
+                .None => http.Response.json(500, ApiError { error: "failed to load AI settings" })
+            }
+        }
+        if route_id == 40u32 {
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<AiSettingsUpdate>(raw_body)
+            let .Ok(upd) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid AI settings json" })
+            }
+            let saved = try update_ai_settings(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key, upd, now_s)
+            return match move saved {
+                .Ok(v) => http.Response.json(200, v)
+                .Err(err) => write_error_response(move err)
+            }
+        }
+        if route_id == 41u32 {
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let limit: i64 = if !raw_body.trim().is_empty() {
+                if (try std.json.decode<AiCategorizeRequest>(raw_body)) is .Ok(r) { r.limit } else { 100 }
+            } else {
+                100
+            }
+            return match categorize_transactions_with_jev(
+                mut db,
+                cfg.db_path,
+                cfg.openrouter_key_file,
+                cfg.openrouter_env_key,
+                limit,
+                now_s,
+                "",
+                "",
+                false,
+            ) {
+                .Ok(rep) => http.Response.json(200, rep)
+                .Err(msg) => http.Response.json(502, ApiError { error: move msg })
+            }
+        }
 
         let query = std.text.from_utf8_slice(req.query()) ?? ""
         route_get(mut db, path, query)
@@ -567,21 +631,33 @@ pub fn parse_ipv4(text: str) -> Option<u32> {
 priv fn periodic_sync_loop(
     interval_hours: u64,
     stop: std.sync.Channel<bool>,
-    db_path: str,
-    simplefin_url_file: str,
+    cfg: ServerConfig,
 ) needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let interval_ns = interval_hours * 3600u64 * 1000000000u64
     while stop.recv_timeout(interval_ns) is .Err(.Timeout) {
-        if (try std.sys.Fs.lstat(simplefin_url_file)).is_err() {
+        if (try std.sys.Fs.lstat(cfg.simplefin_url_file)).is_err() {
             continue
         }
         let now_s = std.sys.Clock.wall().ns / 1000000000
-        let opened = try open_db(db_path, now_s)
+        let opened = try open_db(cfg.db_path, now_s)
         let .Ok(db) = move opened else { continue }
         defer db.close()
-        match sync_simplefin_from_file(mut db, simplefin_url_file, 30, now_s, "", false) {
+        match sync_simplefin_from_file(mut db, cfg.simplefin_url_file, 30, now_s, "", false) {
             .Ok(rep) => {
                 std.sys.Stdio.eprintln("SimpleFIN scheduled sync (${rep.status}): accounts=${rep.accounts_seen} added=${rep.tx_added} updated=${rep.tx_updated}")
+                let ai_opt: Option<AiSettingsResponse> = try get_ai_settings(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key)
+                if ai_opt is .Some(ai) {
+                    if ai.auto_categorize_sync && ai.has_api_key && ai.uncategorized_count > 0 {
+                        match categorize_transactions_with_jev(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key, 100, now_s, "", "", false) {
+                            .Ok(airep) => {
+                                std.sys.Stdio.eprintln("AI categorization (${airep.model}): categorized=${airep.categorized}/${airep.evaluated}")
+                            }
+                            .Err(emsg) => {
+                                std.sys.Stdio.eprintln("AI categorization skipped: $emsg")
+                            }
+                        }
+                    }
+                }
             }
             .Err(msg) => {
                 std.sys.Stdio.eprintln("SimpleFIN scheduled sync failed: $msg")
@@ -591,12 +667,9 @@ priv fn periodic_sync_loop(
 }
 
 pub fn run_server(
-    db_path: str,
+    cfg_in: ServerConfig,
     host: str,
     port: u16,
-    public_origin: str,
-    static_dir: str,
-    simplefin_url_file: str,
     sync_interval_hours: u64,
 ) -> u8 needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
     let .Some(addr) = parse_ipv4(host) else {
@@ -604,22 +677,24 @@ pub fn run_server(
         return 2
     }
     let now_s = std.sys.Clock.wall().ns / 1000000000
-    let init_res = try open_db(db_path, now_s)
+    let init_res = try open_db(cfg_in.db_path, now_s)
     match move init_res {
         .Ok(db) => db.close()
         .Err(_) => {
-            std.sys.Stdio.eprintln("Failed to open or migrate database: $db_path")
+            std.sys.Stdio.eprintln("Failed to open or migrate database: ${cfg_in.db_path}")
             return 1
         }
     }
-    let allowed = if !public_origin.is_empty() { public_origin } else { "http://$host:$port" }
-    std.sys.Stdio.write_out("obol listening on http://$host:$port (db: $db_path, static: $static_dir)\n")?
+    let allowed = if !cfg_in.allowed_origin.is_empty() { cfg_in.allowed_origin.clone() } else { "http://$host:$port" }
+    std.sys.Stdio.write_out("obol listening on http://$host:$port (db: ${cfg_in.db_path}, static: ${cfg_in.static_dir})\n")?
 
     let cfg = ServerConfig {
-        db_path: db_path.clone(),
+        db_path: cfg_in.db_path.clone(),
         allowed_origin: move allowed,
-        static_dir: static_dir.clone(),
-        simplefin_url_file: simplefin_url_file.clone(),
+        static_dir: cfg_in.static_dir.clone(),
+        simplefin_url_file: cfg_in.simplefin_url_file.clone(),
+        openrouter_key_file: cfg_in.openrouter_key_file.clone(),
+        openrouter_env_key: cfg_in.openrouter_env_key.clone(),
     }
 
     let serve_opts = http.ServeOptions {
@@ -631,11 +706,11 @@ pub fn run_server(
         },
     }
 
-    if !simplefin_url_file.is_empty() && sync_interval_hours > 0u64 {
+    if !cfg_in.simplefin_url_file.is_empty() && sync_interval_hours > 0u64 {
         std.sys.Stdio.write_out("SimpleFIN background sync enabled every ${sync_interval_hours}h\n")?
         let stop = std.sync.Channel.new<bool>(1)
         let exit_code = scope {
-            let task = fork { periodic_sync_loop(sync_interval_hours, stop, db_path, simplefin_url_file) }
+            let task = fork { periodic_sync_loop(sync_interval_hours, stop, cfg_in) }
             let code = provide { ObolApp(cfg) } {
                 let served: Option<()> = try http.serve_with(
                     port,

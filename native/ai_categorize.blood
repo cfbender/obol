@@ -1,0 +1,578 @@
+namespace obol
+
+pub const DEFAULT_DECISION_MODEL: str = "typesafe/jev-1.13"
+pub const OPENROUTER_DECISIONS_URL: str = "https://openrouter.ai/api/alpha/decisions"
+pub const JEV_BATCH_SIZE: u64 = 20u64
+priv const JEV_UNCATEGORIZED: str = "Uncategorized"
+
+@derive(std.Json)
+pub struct AiSettingsResponse {
+    pub provider: str = "openrouter",
+    pub decision_model: str = "typesafe/jev-1.13",
+    pub has_api_key: bool = false,
+    pub key_source: str = "",
+    pub auto_categorize_sync: bool = false,
+    pub min_confidence_pct: i64 = 65,
+    pub uncategorized_count: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct AiSettingsUpdate {
+    pub decision_model: Option<str> = .None,
+    pub api_key: Option<str> = .None,
+    pub clear_api_key: bool = false,
+    pub auto_categorize_sync: Option<bool> = .None,
+    pub min_confidence_pct: Option<i64> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct AiCategorizeRequest {
+    pub limit: i64 = 100,
+}
+
+@derive(std.Json)
+pub struct AiCategorizeReport {
+    pub model: str = "",
+    pub evaluated: i64 = 0,
+    pub categorized: i64 = 0,
+    pub skipped_low_confidence: i64 = 0,
+    pub skipped_uncategorized: i64 = 0,
+    pub batches: i64 = 0,
+}
+
+pub struct JevCategoryOption {
+    pub id: i64,
+    pub name: str,
+    pub kind: str,
+    pub description: str,
+}
+
+pub struct JevTxCandidate {
+    pub id: i64,
+    pub date: str,
+    pub amount_cents: i64,
+    pub merchant_name: str,
+    pub raw_description: str,
+    pub account_name: str,
+    pub account_type: str,
+    pub notes: str,
+}
+
+pub struct JevChoice {
+    pub category_id: Option<i64> = .None,
+    pub category_name: str = "",
+    pub confidence_bps: Option<i64> = .None,
+}
+
+pub fn default_openrouter_key_path(db_path: str) -> str {
+    let trimmed = db_path.trim()
+    if trimmed.is_empty() || trimmed == ":memory:" {
+        return ""
+    }
+    let dir = (try std.path.parent(trimmed)).ok() ?? "."
+    std.path.join(dir, "openrouter.key")
+}
+
+priv fn read_secret_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    if path.trim().is_empty() { return .None }
+    let .Ok(raw) = (try std.sys.Fs.read(path)) else { return .None }
+    let text = (try std.text.from_utf8_slice(raw.view_of())).ok() ?? return .None
+    let trimmed = text.trim()
+    if trimmed.is_empty() { return .None }
+    .Some(trimmed)
+}
+
+/// Resolves the OpenRouter API key from (1) saved key file alongside the DB,
+/// (2) explicit configured key file, or (3) pre-read OBOL_OPENROUTER_API_KEY value.
+pub fn resolve_openrouter_key(db_path: str, configured_key_file: str, env_api_key: str) -> (str, str)
+    needs { std.sys.Fs } {
+    let saved_path = default_openrouter_key_path(db_path)
+    if read_secret_file(saved_path) is .Some(k) {
+        return (move k, "saved")
+    }
+    if read_secret_file(configured_key_file) is .Some(k) {
+        return (move k, "file")
+    }
+    let env_key = env_api_key.trim()
+    if !env_key.is_empty() {
+        return (move env_key, "env")
+    }
+    ("", "")
+}
+
+priv fn ensure_ai_settings_row(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec(
+        "INSERT OR IGNORE INTO ai_settings (id, provider, decision_model, auto_categorize_sync, min_confidence_bps, updated_at) VALUES (1, 'openrouter', 'typesafe/jev-1.13', 0, 6500, 0)",
+    )?
+}
+
+pub fn count_uncategorized(mut db: bsqlite.Database) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query(
+        "SELECT COUNT(*) FROM transactions WHERE category_id IS NULL AND category_locked = 0 AND is_hidden = 0 AND transfer_pair_id IS NULL",
+    )?
+    if rows.is_empty() { return 0 }
+    cell_i64(rows, 0, 0)?
+}
+
+pub fn get_ai_settings(
+    mut db: bsqlite.Database,
+    db_path: str,
+    configured_key_file: str,
+    env_api_key: str,
+) -> AiSettingsResponse needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    ensure_ai_settings_row(mut db)?
+    let rows = db.query(
+        "SELECT provider, decision_model, auto_categorize_sync, min_confidence_bps FROM ai_settings WHERE id = 1 LIMIT 1",
+    )?
+    let provider = if !rows.is_empty() { cell_str(rows, 0, 0)? } else { "openrouter" }
+    let raw_model = if !rows.is_empty() { cell_str(rows, 0, 1)?.trim() } else { "" }
+    let model = if raw_model.is_empty() { DEFAULT_DECISION_MODEL } else { move raw_model }
+    let auto_sync = if !rows.is_empty() { cell_i64(rows, 0, 2)? != 0 } else { false }
+    let conf_bps = if !rows.is_empty() { cell_i64(rows, 0, 3)? } else { 6500 }
+
+    let (key, src) = resolve_openrouter_key(db_path, configured_key_file, env_api_key)
+    let has_key = !key.is_empty()
+    std.text.zeroize(mut key)
+
+    let uncat = count_uncategorized(mut db)?
+    AiSettingsResponse {
+        provider: move provider,
+        decision_model: move model,
+        has_api_key: has_key,
+        key_source: move src,
+        auto_categorize_sync: auto_sync,
+        min_confidence_pct: conf_bps / 100,
+        uncategorized_count: uncat,
+    }
+}
+
+pub fn update_ai_settings(
+    mut db: bsqlite.Database,
+    db_path: str,
+    configured_key_file: str,
+    env_api_key: str,
+    input: AiSettingsUpdate,
+    now_s: i64,
+) -> AiSettingsResponse needs { OpenSSL, std.sys.Fs } fails { StoreWriteError } {
+    let cur_opt: Option<AiSettingsResponse> = try get_ai_settings(mut db, db_path, configured_key_file, env_api_key)
+    let .Some(cur) = move cur_opt else { fail StoreWriteError.Db }
+
+    let next_model = match input.decision_model {
+        .Some(raw) => {
+            let trimmed = raw.trim()
+            if trimmed.is_empty() { DEFAULT_DECISION_MODEL } else { trimmed }
+        }
+        .None => cur.decision_model.clone()
+    }
+    if next_model.len() > 160 || next_model.contains("\n") || next_model.contains("\r") {
+        fail StoreWriteError.Invalid("invalid decision model identifier")
+    }
+
+    let next_auto = match input.auto_categorize_sync {
+        .Some(b) => b
+        .None => cur.auto_categorize_sync
+    }
+    let next_conf_pct = match input.min_confidence_pct {
+        .Some(p) => {
+            if p < 0 || p > 100 {
+                fail StoreWriteError.Invalid("minimum confidence must be between 0 and 100")
+            }
+            p
+        }
+        .None => cur.min_confidence_pct
+    }
+
+    if input.clear_api_key {
+        let saved_path = default_openrouter_key_path(db_path)
+        if !saved_path.is_empty() && (try std.sys.Fs.lstat(saved_path)).is_ok() {
+            if (try std.sys.Fs.remove(saved_path)).is_err() {
+                fail StoreWriteError.Invalid("could not remove saved OpenRouter key file")
+            }
+        }
+    } else if input.api_key is .Some(raw_key) {
+        let trimmed_key = raw_key.trim()
+        if !trimmed_key.is_empty() {
+            let saved_path = default_openrouter_key_path(db_path)
+            if saved_path.is_empty() {
+                std.text.zeroize(mut trimmed_key)
+                fail StoreWriteError.Invalid("cannot save API key for in-memory database")
+            }
+            let payload = "${trimmed_key}\n"
+            let ok = write_secret_file(saved_path, payload)
+            std.text.zeroize(mut trimmed_key)
+            std.text.zeroize(mut payload)
+            if !ok {
+                fail StoreWriteError.Invalid("could not write OpenRouter key file at $saved_path")
+            }
+        }
+    }
+
+    let upd = try db.exec_params(
+        "UPDATE ai_settings SET decision_model = ?, auto_categorize_sync = ?, min_confidence_bps = ?, updated_at = ? WHERE id = 1",
+        [
+            bsqlite.OwnedVal.text(next_model),
+            bsqlite.OwnedVal.Int(if next_auto { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(next_conf_pct * 100),
+            bsqlite.OwnedVal.Int(now_s),
+        ],
+    )
+    if upd.is_err() { fail StoreWriteError.Db }
+
+    let out_opt: Option<AiSettingsResponse> = try get_ai_settings(mut db, db_path, configured_key_file, env_api_key)
+    let .Some(v) = move out_opt else { fail StoreWriteError.Db }
+    move v
+}
+
+priv fn load_category_options(mut db: bsqlite.Database) -> Vec<JevCategoryOption>
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let rows = db.query(
+        r#"
+        SELECT id, name, kind, group_name
+        FROM categories
+        WHERE is_hidden = 0
+        ORDER BY kind ASC, sort_order ASC, name ASC
+        "#,
+    )?
+    let out: Vec<JevCategoryOption> = []
+    for r in 0..rows.len() {
+        let cid = cell_i64(rows, r, 0)?
+        let name = cell_str(rows, r, 1)?
+        let kind = cell_str(rows, r, 2)?
+        let group = cell_str(rows, r, 3)?.trim()
+        if name.trim().is_empty() { continue }
+
+        let desc = if kind == "income" {
+            "Income category"
+        } else if kind == "transfer" {
+            "Transfer category"
+        } else {
+            "Expense category"
+        }
+        if !group.is_empty() && std.text.ascii_lower_str(group) != std.text.ascii_lower_str(kind) {
+            desc.push(" ($group)")
+        }
+
+        // Enrich each category with up to 5 top merchant examples from the user's own ledger.
+        let ex_rows = db.query_params(
+            r#"
+            SELECT merchant_name, COUNT(*) AS cnt
+            FROM transactions
+            WHERE category_id = ? AND is_hidden = 0 AND TRIM(merchant_name) != ''
+            GROUP BY LOWER(TRIM(merchant_name))
+            ORDER BY cnt DESC, MAX(date) DESC
+            LIMIT 5
+            "#,
+            [bsqlite.OwnedVal.Int(cid)],
+        )?
+        if !ex_rows.is_empty() {
+            desc.push("; examples: ")
+            for i in 0..ex_rows.len() {
+                if i > 0 { desc.push(", ") }
+                desc.push(cell_str(ex_rows, i, 0)?.trim())
+            }
+        }
+
+        out.push(JevCategoryOption {
+            id: cid,
+            name: move name,
+            kind: move kind,
+            description: move desc,
+        })
+    }
+    move out
+}
+
+priv fn load_uncategorized_candidates(mut db: bsqlite.Database, limit: i64) -> Vec<JevTxCandidate>
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let rows = db.query_params(
+        r#"
+        SELECT
+            t.id,
+            t.date,
+            t.amount_cents,
+            t.merchant_name,
+            t.raw_description,
+            COALESCE(a.display_name, a.name, ''),
+            COALESCE(a.type, 'other'),
+            t.notes
+        FROM transactions t
+        JOIN accounts a ON a.id = t.account_id
+        WHERE t.category_id IS NULL
+          AND t.category_locked = 0
+          AND t.is_hidden = 0
+          AND t.transfer_pair_id IS NULL
+        ORDER BY t.date DESC, t.id DESC
+        LIMIT ?
+        "#,
+        [bsqlite.OwnedVal.Int(limit)],
+    )?
+    let out: Vec<JevTxCandidate> = []
+    for r in 0..rows.len() {
+        out.push(JevTxCandidate {
+            id: cell_i64(rows, r, 0)?,
+            date: cell_str(rows, r, 1)?,
+            amount_cents: cell_i64(rows, r, 2)?,
+            merchant_name: cell_str(rows, r, 3)?,
+            raw_description: cell_str(rows, r, 4)?,
+            account_name: cell_str(rows, r, 5)?,
+            account_type: cell_str(rows, r, 6)?,
+            notes: cell_str(rows, r, 7)?,
+        })
+    }
+    move out
+}
+
+/// Builds a batched OpenRouter Decisions API request (`POST /api/alpha/decisions`)
+/// classifying every transaction in `txs` (keyed `t0`, `t1`, ...) into one of
+/// `categories` or `Uncategorized`, preserving category order in Choice criteria.
+pub fn build_jev_batch_request(
+    model: str,
+    categories: Vec<JevCategoryOption>,
+    txs: Vec<JevTxCandidate>,
+) -> str {
+    let w = std.json.Writer.new()
+    w.begin_object()
+    w.field_str("model", model)
+
+    // state: { transactions: { t0: { ... }, ... } }
+    w.key("state")
+    w.begin_object()
+    w.key("transactions")
+    w.begin_object()
+    for i in 0..txs.len() {
+        let tx = txs[i]
+        let key = "t$i"
+        let dir = if tx.amount_cents > 0 { "inflow" } else { "outflow" }
+        let amt = "$$${format_cents(tx.amount_cents)}"
+        w.key(key)
+        w.begin_object()
+        w.field_str("merchant", tx.merchant_name)
+        w.field_str("raw_description", tx.raw_description)
+        w.field_str("account", tx.account_name)
+        w.field_str("account_type", tx.account_type)
+        w.field_str("amount", amt)
+        w.field_str("direction", dir)
+        w.field_str("date", tx.date)
+        if !tx.notes.trim().is_empty() {
+            w.field_str("notes", tx.notes.trim())
+        }
+        w.end_object()
+    }
+    w.end_object()
+    w.end_object()
+
+    // questions: { t0: { type: "choice", instructions: ..., criteria: { ... } }, ... }
+    w.key("questions")
+    w.begin_object()
+    for i in 0..txs.len() {
+        let tx = txs[i]
+        let key = "t$i"
+        let amt = "$$${format_cents(tx.amount_cents)}"
+        let instr = "Choose the single best budget category for transaction `$key` (${tx.merchant_name}, $amt on ${tx.account_name}). Pick $JEV_UNCATEGORIZED if none clearly fit."
+        w.key(key)
+        w.begin_object()
+        w.field_str("type", "choice")
+        w.field_str("instructions", instr)
+        w.key("criteria")
+        w.begin_object()
+        let saw_uncat = false
+        for c in categories {
+            if c.name == JEV_UNCATEGORIZED { saw_uncat = true }
+            w.field_str(c.name, c.description)
+        }
+        if !saw_uncat {
+            w.field_str(JEV_UNCATEGORIZED, "None of the categories above clearly fit this transaction.")
+        }
+        w.end_object()
+        w.end_object()
+    }
+    w.end_object()
+
+    w.end_object()
+    w.finish()
+}
+
+/// Decodes the `answers` object from an OpenRouter Decisions API response.
+pub fn parse_jev_batch_response(
+    categories: Vec<JevCategoryOption>,
+    tx_count: u64,
+    raw_body: [u8],
+) -> Result<Vec<JevChoice>, str> {
+    let root = std.json.Cursor.new(raw_body)
+    let answers_opt = (try root.get_field("answers")).ok() ?? .None
+    let .Some(answers) = answers_opt else {
+        return .Err("OpenRouter Decisions response missing answers")
+    }
+
+    let out: Vec<JevChoice> = []
+    for i in 0..tx_count {
+        let key = "t$i"
+        let item_opt = (try answers.get_field(key)).ok() ?? .None
+        let .Some(item) = item_opt else {
+            out.push(JevChoice {})
+            continue
+        }
+        let choice_name = ((try item.opt_str("choice")).ok() ?? .None) ?? ""
+        let conf_opt = (try item.opt_f64("confidence")).ok() ?? .None
+        let conf_bps: Option<i64> = match conf_opt {
+            .Some(v) => {
+                let scaled = (v * 10000.0).to_i64()
+                let clamped = if scaled < 0 { 0 } else if scaled > 10000 { 10000 } else { scaled }
+                .Some(clamped)
+            }
+            .None => .None
+        }
+
+        let matched_id: Option<i64> = .None
+        if !choice_name.is_empty() && choice_name != JEV_UNCATEGORIZED {
+            for c in categories {
+                if c.name == choice_name {
+                    matched_id = .Some(c.id)
+                    break
+                }
+            }
+        }
+        out.push(JevChoice {
+            category_id: matched_id,
+            category_name: move choice_name,
+            confidence_bps: conf_bps,
+        })
+    }
+    .Ok(move out)
+}
+
+priv fn extract_openrouter_error(status: u16, raw_body: [u8]) -> str {
+    let root = std.json.Cursor.new(raw_body)
+    if ((try root.get_field("error")).ok() ?? .None) is .Some(err_obj) {
+        if ((try err_obj.opt_str("message")).ok() ?? .None) is .Some(msg) {
+            let trimmed = msg.trim()
+            if !trimmed.is_empty() {
+                return "OpenRouter ($status): $trimmed"
+            }
+        }
+    }
+    if status == 401u16 { return "OpenRouter rejected the API key (HTTP 401)" }
+    if status == 402u16 { return "OpenRouter account has insufficient credits (HTTP 402)" }
+    if status == 429u16 { return "OpenRouter rate limit reached (HTTP 429)" }
+    "OpenRouter Decisions request failed (HTTP $status)"
+}
+
+/// Categorizes uncategorized unlocked transactions using OpenRouter's Decisions API
+/// (Jev by default) in batches of up to 20 transactions.
+pub fn categorize_transactions_with_jev(
+    mut db: bsqlite.Database,
+    db_path: str,
+    configured_key_file: str,
+    env_api_key: str,
+    requested_limit: i64,
+    now_s: i64,
+    endpoint_override: str,
+    extra_ca_pem: str,
+    allow_private: bool,
+) -> Result<AiCategorizeReport, str> needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let settings_opt: Option<AiSettingsResponse> = try get_ai_settings(mut db, db_path, configured_key_file, env_api_key)
+    let .Some(settings) = move settings_opt else {
+        return .Err("failed to read AI settings")
+    }
+    let (api_key, _) = resolve_openrouter_key(db_path, configured_key_file, env_api_key)
+    defer { std.text.zeroize(mut api_key) }
+    if api_key.is_empty() {
+        return .Err("OpenRouter API key is not configured; add one in Settings")
+    }
+
+    let cats_opt: Option<Vec<JevCategoryOption>> = try load_category_options(mut db)
+    let .Some(categories) = move cats_opt else {
+        return .Err("failed to load categories")
+    }
+    if categories.is_empty() {
+        return .Err("no categories available yet; import or create categories first")
+    }
+
+    let limit = if requested_limit <= 0 { 100 } else if requested_limit > 200 { 200 } else { requested_limit }
+    let cands_opt: Option<Vec<JevTxCandidate>> = try load_uncategorized_candidates(mut db, limit)
+    let .Some(candidates) = move cands_opt else {
+        return .Err("failed to load uncategorized transactions")
+    }
+
+    let report = AiCategorizeReport { model: settings.decision_model.clone() }
+    if candidates.is_empty() {
+        return .Ok(move report)
+    }
+
+    let endpoint = if endpoint_override.trim().is_empty() {
+        OPENROUTER_DECISIONS_URL
+    } else {
+        endpoint_override.trim()
+    }
+    let min_conf_bps = settings.min_confidence_pct * 100
+    let auth_header = "Bearer $api_key"
+    defer { std.text.zeroize(mut auth_header) }
+    let extra_headers = "Content-Type: application/json\r\nHTTP-Referer: https://github.com/cfbender/obol\r\nX-OpenRouter-Title: Obol\r\n"
+
+    let offset = 0u64
+    while offset < candidates.len() {
+        let end = if offset + JEV_BATCH_SIZE < candidates.len() { offset + JEV_BATCH_SIZE } else { candidates.len() }
+        let slice: Vec<JevTxCandidate> = []
+        for i in offset..end {
+            slice.push(candidates[i].clone())
+        }
+        let body = build_jev_batch_request(settings.decision_model, categories, slice)
+        let reply = match https_send(
+            .Post,
+            endpoint,
+            body,
+            HttpsOptions {
+                auth_header: auth_header.clone(),
+                extra_headers: extra_headers.clone(),
+                extra_ca_pem: extra_ca_pem.clone(),
+                timeout_ms: 30000,
+                max_bytes: 2 * 1024 * 1024,
+                allow_private,
+            },
+        ) {
+            .Ok(r) => move r
+            .Err(msg) => return .Err(move msg)
+        }
+        if reply.status < 200u16 || reply.status >= 300u16 {
+            return .Err(extract_openrouter_error(reply.status, reply.body.view_of()))
+        }
+
+        let choices = match parse_jev_batch_response(categories, slice.len(), reply.body.view_of()) {
+            .Ok(ch) => move ch
+            .Err(msg) => return .Err(move msg)
+        }
+        report.batches = report.batches + 1
+
+        let tx_begin = try db.exec("BEGIN IMMEDIATE")
+        if tx_begin.is_err() { return .Err("database write failed") }
+        for i in 0..slice.len() {
+            report.evaluated = report.evaluated + 1
+            let choice = choices[i]
+            let .Some(cat_id) = choice.category_id else {
+                report.skipped_uncategorized = report.skipped_uncategorized + 1
+                continue
+            }
+            if choice.confidence_bps is .Some(bps) && bps < min_conf_bps {
+                report.skipped_low_confidence = report.skipped_low_confidence + 1
+                continue
+            }
+            let upd = try db.exec_params(
+                "UPDATE transactions SET category_id = ?, updated_at = ? WHERE id = ? AND category_locked = 0 AND category_id IS NULL",
+                [
+                    bsqlite.OwnedVal.Int(cat_id),
+                    bsqlite.OwnedVal.Int(now_s),
+                    bsqlite.OwnedVal.Int(slice[i].id),
+                ],
+            )
+            if upd is .Ok(changed) && changed > 0 {
+                report.categorized = report.categorized + 1
+            }
+        }
+        if (try db.exec("COMMIT")).is_err() {
+            return .Err("failed to commit categorized transactions")
+        }
+        offset = end
+    }
+
+    .Ok(move report)
+}

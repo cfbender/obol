@@ -42,9 +42,10 @@ test "schema enforces migrations checks foreign keys and partial unique index" {
         let db = open_memory_db(1700000000)?
         defer db.close()
 
-        let mig = db.query("SELECT version FROM schema_migrations")?
-        assert mig.len() == 1
-        assert cell_i64(mig, 0, 0)? == SCHEMA_VERSION
+        let mig = db.query("SELECT version FROM schema_migrations ORDER BY version ASC")?
+        assert mig.len() == 2
+        assert cell_i64(mig, 0, 0)? == 1
+        assert cell_i64(mig, 1, 0)? == SCHEMA_VERSION
 
         // Invalid account type violates CHECK constraint
         assert (try db.exec(
@@ -869,6 +870,192 @@ test "http monarch import endpoints and favicon route work" {
             assert accts.status == 200
             let accts_body = std.text.from_utf8_slice(accts.body.as_bytes())?
             assert accts_body.contains("-4850")
+            assert !accts_body.contains("Monarch Import")
+        }
+        }
+    }
+}
+
+test "schema v2 migration cleans monarch import institution and imported group" {
+    provide { std.sys.Host } {
+        let now_s: i64 = 1798502400
+        let db = open_memory_db(now_s)?
+        defer db.close()
+
+        // Simulate a v1 database with legacy synthetic labels and a colliding category name
+        let _ = db.exec("DELETE FROM schema_migrations WHERE version = 2")?
+        let _ = db.exec("INSERT INTO institutions (provider, external_id, name, created_at) VALUES ('manual', 'monarch_import', 'Monarch Import', 1)")?
+        let inst_id = db.last_insert_rowid()
+        let _ = db.exec_params(
+            "INSERT INTO accounts (institution_id, name, type, created_at) VALUES (?, 'Legacy Checking', 'checking', 1)",
+            [bsqlite.OwnedVal.Int(inst_id)],
+        )?
+        let _ = db.exec("INSERT INTO categories (group_name, name, kind) VALUES ('Imported', 'Groceries', 'expense')")?
+        let _ = db.exec("INSERT INTO categories (group_name, name, kind) VALUES ('', 'Dining', 'expense')")?
+        let _ = db.exec("INSERT INTO categories (group_name, name, kind) VALUES ('Imported', 'Dining', 'expense')")?
+
+        // Running migrate applies v2 cleanly without UNIQUE collision
+        migrate(mut db, now_s + 10)?
+
+        let insts = db.query("SELECT id FROM institutions WHERE external_id = 'monarch_import'")?
+        assert insts.is_empty()
+
+        let acc = list_accounts(mut db)?
+        assert acc.accounts.len() == 1
+        assert acc.accounts[0].institution_name == ""
+
+        let groc = db.query("SELECT group_name FROM categories WHERE name = 'Groceries'")?
+        assert groc.len() == 1
+        assert cell_str(groc, 0, 0)? == ""
+
+        // Fresh Monarch import also creates no synthetic institution or 'Imported' group
+        let csv = "Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags\n2026-12-11,Cafe,Coffee Shops,Everyday Card,CAFE,,-5.50,\n"
+        let rep = import_monarch_transactions(mut db, csv, now_s + 20)?
+        assert rep.rows_added == 1
+        let insts2 = db.query("SELECT id FROM institutions")?
+        assert insts2.is_empty()
+        let coffee = db.query("SELECT group_name FROM categories WHERE name = 'Coffee Shops'")?
+        assert coffee.len() == 1
+        assert cell_str(coffee, 0, 0)? == ""
+    }
+}
+
+test "jev request builder and response parser handle order confidence and uncategorized" {
+    let cats: Vec<JevCategoryOption> = [
+        JevCategoryOption {
+            id: 10,
+            name: "Groceries",
+            kind: "expense",
+            description: "Expense category. Recent merchants: Trader Joe's, Whole Foods",
+        },
+        JevCategoryOption {
+            id: 20,
+            name: "Dining",
+            kind: "expense",
+            description: "Expense category. Recent merchants: Sweetgreen",
+        },
+    ]
+    let txs: Vec<JevTxCandidate> = [
+        JevTxCandidate {
+            id: 101,
+            date: "2026-12-10",
+            amount_cents: -4520,
+            merchant_name: "Trader Joe's",
+            raw_description: "TRADER JOES #123",
+            account_name: "Chase Freedom",
+            account_type: "credit_card",
+            notes: "Weekly run",
+        },
+        JevTxCandidate {
+            id: 102,
+            date: "2026-12-11",
+            amount_cents: 250000,
+            merchant_name: "Acme Payroll",
+            raw_description: "ACME INC DIR DEP",
+            account_name: "Ally Checking",
+            account_type: "checking",
+            notes: "",
+        },
+    ]
+
+    let body = build_jev_batch_request(DEFAULT_DECISION_MODEL, cats, txs)
+    assert body.contains("\"model\":\"typesafe/jev-1.13\"")
+    assert body.contains("\"amount\":\"$-45.20\"")
+    assert body.contains("\"direction\":\"outflow\"")
+    assert body.contains("\"direction\":\"inflow\"")
+    assert body.contains("\"notes\":\"Weekly run\"")
+    assert body.contains("Recent merchants: Trader Joe's, Whole Foods")
+
+    // Choice criteria preserve category insertion order with Uncategorized last
+    let idx_groc = body.find("\"Groceries\"") ?? 999999u64
+    let idx_din = body.find("\"Dining\"") ?? 999999u64
+    let idx_unc = body.find("\"Uncategorized\"") ?? 999999u64
+    assert idx_groc < idx_din
+    assert idx_din < idx_unc
+
+    let resp = "{\"answers\":{\"t0\":{\"choice\":\"Groceries\",\"confidence\":0.91},\"t1\":{\"choice\":\"Uncategorized\",\"confidence\":0.42},\"t2\":{\"choice\":\"Unknown\",\"confidence\":0.99}}}"
+    let parsed: Vec<JevChoice> = match parse_jev_batch_response(cats, 4u64, std.bytes.of_str(resp)) {
+        .Ok(v) => move v
+        .Err(_) => { assert false; [] }
+    }
+    assert parsed.len() == 4u64
+    assert parsed[0].category_id is .Some(10)
+    assert parsed[0].confidence_bps is .Some(9100)
+    assert parsed[1].category_id.is_none()
+    assert parsed[1].confidence_bps is .Some(4200)
+    assert parsed[2].category_id.is_none()
+    assert parsed[3].category_id.is_none()
+    assert parsed[3].confidence_bps.is_none()
+
+    assert parse_jev_batch_response(cats, 1u64, std.bytes.of_str("{}")).is_err()
+}
+
+test "http ai settings save clear and never leak api key" {
+    provide { std.sys.Host } {
+        let now_s: i64 = 1798502400
+        let tmp_dir = "/tmp/obol_ai_http_test"
+        let db_path = "/tmp/obol_ai_http_test/obol.db"
+        let key_path = "/tmp/obol_ai_http_test/openrouter.key"
+        let _ = try std.sys.Fs.create_dir(tmp_dir)
+        let _ = try std.sys.Fs.remove(db_path)
+        let _ = try std.sys.Fs.remove(key_path)
+        defer {
+            let _ = try std.sys.Fs.remove(db_path)
+            let _ = try std.sys.Fs.remove(key_path)
+        }
+        {
+            let db = open_db(db_path, now_s)?
+            db.close()
+        }
+
+        provide { OpenSSL } {
+        provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: "" }) } {
+            let r0 = http.call(.Get, "/api/v1/ai/settings")
+            assert r0.status == 200
+            let b0 = std.text.from_utf8_slice(r0.body.as_bytes())?
+            assert b0.contains("\"decision_model\":\"typesafe/jev-1.13\"")
+            assert b0.contains("\"min_confidence_pct\":65")
+
+            let hdrs = "X-Obol-Client: web\r\nContent-Type: application/json\r\n"
+            let r1 = http.call(
+                .Put,
+                "/api/v1/ai/settings",
+                hdrs,
+                std.json.encode(AiSettingsUpdate {
+                    decision_model: .Some("typesafe/jev-1.13"),
+                    api_key: .Some("sk-or-v1-supersecret-obol-test"),
+                    auto_categorize_sync: .Some(true),
+                    min_confidence_pct: .Some(75),
+                }),
+            )
+            assert r1.status == 200
+            let b1 = std.text.from_utf8_slice(r1.body.as_bytes())?
+            assert b1.contains("\"has_api_key\":true")
+            assert b1.contains("\"key_source\":\"saved\"")
+            assert b1.contains("\"auto_categorize_sync\":true")
+            assert b1.contains("\"min_confidence_pct\":75")
+            assert !b1.contains("supersecret")
+
+            let saved = std.sys.Fs.read_text(key_path)?
+            assert saved.trim() == "sk-or-v1-supersecret-obol-test"
+
+            let r_bad = http.call(
+                .Put,
+                "/api/v1/ai/settings",
+                hdrs,
+                std.json.encode(AiSettingsUpdate { min_confidence_pct: .Some(150) }),
+            )
+            assert r_bad.status == 400
+
+            let r2 = http.call(
+                .Put,
+                "/api/v1/ai/settings",
+                hdrs,
+                std.json.encode(AiSettingsUpdate { clear_api_key: true }),
+            )
+            assert r2.status == 200
+            let b2 = std.text.from_utf8_slice(r2.body.as_bytes())?
+            assert !b2.contains("\"key_source\":\"saved\"")
         }
         }
     }

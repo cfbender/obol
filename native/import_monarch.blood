@@ -46,34 +46,10 @@ priv fn infer_category_kind(name: str, amount_cents: i64) -> str {
 priv fn infer_category_group(kind: str) -> str {
     if kind == "income" { "Income" }
     else if kind == "transfer" { "Transfers" }
-    else { "Imported" }
+    else { "" }
 }
 
-priv fn ensure_monarch_institution(mut db: bsqlite.Database, now_s: i64) -> i64 needs { std.sys.Fs } fails { bsqlite.Error } {
-    let q_params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text("manual"),
-        bsqlite.OwnedVal.text("monarch_import"),
-    ]
-    let existing = db.query_params(
-        "SELECT id FROM institutions WHERE provider = ? AND external_id = ? LIMIT 1",
-        q_params.view_of(),
-    )?
-    if !existing.is_empty() { return cell_i64(existing, 0, 0)? }
-
-    let ins_params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.text("manual"),
-        bsqlite.OwnedVal.text("monarch_import"),
-        bsqlite.OwnedVal.text("Monarch Import"),
-        bsqlite.OwnedVal.Int(now_s),
-    ]
-    let _ = db.exec_params(
-        "INSERT INTO institutions (provider, external_id, name, status, created_at) VALUES (?, ?, ?, 'healthy', ?)",
-        ins_params.view_of(),
-    )?
-    db.last_insert_rowid()
-}
-
-priv fn ensure_account(mut db: bsqlite.Database, inst_id: i64, name: str, now_s: i64, mut created: i64) -> i64
+priv fn ensure_account(mut db: bsqlite.Database, name: str, now_s: i64, mut created: i64) -> i64
     needs { std.sys.Fs } fails { bsqlite.Error } {
     let trimmed = name.trim()
     let acct_name = if trimmed.is_empty() { "Unassigned Account" } else { trimmed }
@@ -86,7 +62,6 @@ priv fn ensure_account(mut db: bsqlite.Database, inst_id: i64, name: str, now_s:
     let ext_id = "monarch:${std.text.ascii_lower_str(acct_name)}"
     let acct_type = infer_account_type(acct_name)
     let ins_params: Vec<bsqlite.OwnedVal> = [
-        bsqlite.OwnedVal.Int(inst_id),
         bsqlite.OwnedVal.text(ext_id),
         bsqlite.OwnedVal.text(acct_name),
         bsqlite.OwnedVal.text(acct_name),
@@ -94,7 +69,7 @@ priv fn ensure_account(mut db: bsqlite.Database, inst_id: i64, name: str, now_s:
         bsqlite.OwnedVal.Int(now_s),
     ]
     let _ = db.exec_params(
-        "INSERT INTO accounts (institution_id, external_id, name, display_name, type, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO accounts (institution_id, external_id, name, display_name, type, created_at) VALUES (NULL, ?, ?, ?, ?, ?)",
         ins_params.view_of(),
     )?
     created = created + 1
@@ -203,7 +178,6 @@ pub fn import_monarch_transactions(mut db: bsqlite.Database, data: [u8], now_s: 
     }
 
     let report = ImportReport {}
-    let inst_id = ensure_monarch_institution(mut db, now_s)?
     let seen = Map.new<str, i64>()
 
     let _ = db.exec("BEGIN IMMEDIATE")?
@@ -227,7 +201,7 @@ pub fn import_monarch_transactions(mut db: bsqlite.Database, data: [u8], now_s: 
         let notes = rec_field_str(rec, col_notes)?.trim()
         let tags_raw = rec_field_str(rec, col_tags)?.trim()
 
-        let acct_id = ensure_account(mut db, inst_id, acct_name, now_s, mut report.accounts_created)?
+        let acct_id = ensure_account(mut db, acct_name, now_s, mut report.accounts_created)?
         let cat_id = ensure_category(mut db, cat_name, amount_cents, mut report.categories_created)?
 
         // Occurrence counter distinguishes genuine duplicate purchases on the same day
@@ -329,7 +303,6 @@ pub fn import_monarch_balances(
     }
 
     let report = ImportReport {}
-    let inst_id = ensure_monarch_institution(mut db, now_s)?
     let touched = Set.new<i64>()
 
     let _ = db.exec("BEGIN IMMEDIATE")?
@@ -347,7 +320,7 @@ pub fn import_monarch_balances(
         let bal_cents = if negate { -parsed } else { parsed }
         let row_acct = rec_field_str(rec, col_account)?.trim()
         let acct_name = if !row_acct.is_empty() { row_acct } else { default_account.trim() }
-        let acct_id = ensure_account(mut db, inst_id, acct_name, now_s, mut report.accounts_created)?
+        let acct_id = ensure_account(mut db, acct_name, now_s, mut report.accounts_created)?
         let _ = touched.insert(acct_id)
 
         let changed = db.exec_params(
