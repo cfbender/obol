@@ -21,6 +21,18 @@ pub struct PaypalImportRequest {
     pub account_name: str = "PayPal",
 }
 
+@derive(std.Json)
+pub struct MonarchTxImportRequest {
+    pub csv: str = "",
+}
+
+@derive(std.Json)
+pub struct MonarchBalancesImportRequest {
+    pub csv: str = "",
+    pub account_name: str = "",
+    pub negate: bool = false,
+}
+
 @derive(Copy, std.Json)
 pub struct DeletedResponse {
     pub deleted: bool,
@@ -176,9 +188,12 @@ priv fn serve_static_asset(static_dir: str, path: str) -> http.Response needs { 
     }
     let filename = ""
     let content_type = ""
-    if path == "/" || path == "/accounts" || path == "/transactions" || path == "/plan" || path == "/sync" {
+    if path == "/" || path == "/accounts" || path == "/transactions" || path == "/plan" || path == "/sync" || path == "/settings" {
         filename = "index.html"
         content_type = "text/html; charset=utf-8"
+    } else if path == "/favicon.svg" {
+        filename = "favicon.svg"
+        content_type = "image/svg+xml"
     } else if path == "/assets/obol.wasm" {
         filename = "obol.wasm"
         content_type = "application/wasm"
@@ -221,6 +236,8 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
         b.add(.Get, "/transactions", 12)?
         b.add(.Get, "/plan", 18)?
         b.add(.Get, "/sync", 17)?
+        b.add(.Get, "/settings", 19)?
+        b.add(.Get, "/favicon.svg", 29)?
         b.add(.Get, "/assets/obol.wasm", 13)?
         b.add(.Get, "/assets/bridge.js", 14)?
         b.add(.Get, "/assets/host.js", 15)?
@@ -236,6 +253,8 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
         b.add(.Get, "/api/v1/sync/status", 20)?
         b.add(.Post, "/api/v1/sync/run", 21)?
         b.add(.Post, "/api/v1/imports/paypal", 22)?
+        b.add(.Post, "/api/v1/imports/monarch/transactions", 27)?
+        b.add(.Post, "/api/v1/imports/monarch/balances", 28)?
         b.add(.Get, "/api/v1/rules", 23)?
         b.add(.Post, "/api/v1/rules", 24)?
         b.add(.Post, "/api/v1/rules/apply", 25)?
@@ -363,6 +382,46 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
             return match imp {
                 .Some(rep) => http.Response.json(200, rep)
                 .None => http.Response.json(400, ApiError { error: "could not parse PayPal CSV; check headers" })
+            }
+        }
+        if route_id == 27u32 {
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<MonarchTxImportRequest>(raw_body)
+            let .Ok(imp_req) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid Monarch transactions import payload" })
+            }
+            if imp_req.csv.trim().is_empty() {
+                return http.Response.json(400, ApiError { error: "Monarch transactions CSV content is empty" })
+            }
+            let imp: Option<ImportReport> = try import_monarch_transactions(
+                mut db,
+                std.bytes.of_str(imp_req.csv),
+                now_s,
+            )
+            return match imp {
+                .Some(rep) => http.Response.json(200, rep)
+                .None => http.Response.json(400, ApiError { error: "could not parse Monarch transactions CSV; check headers (Date, Amount, ...)" })
+            }
+        }
+        if route_id == 28u32 {
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<MonarchBalancesImportRequest>(raw_body)
+            let .Ok(imp_req) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid Monarch balances import payload" })
+            }
+            if imp_req.csv.trim().is_empty() {
+                return http.Response.json(400, ApiError { error: "Monarch balances CSV content is empty" })
+            }
+            let imp: Option<ImportReport> = try import_monarch_balances(
+                mut db,
+                std.bytes.of_str(imp_req.csv),
+                imp_req.account_name,
+                imp_req.negate,
+                now_s,
+            )
+            return match imp {
+                .Some(rep) => http.Response.json(200, rep)
+                .None => http.Response.json(400, ApiError { error: "could not parse Monarch balances CSV; check headers (Date, Balance/Amount, Account) or enter an account name" })
             }
         }
         if route_id == 24u32 {

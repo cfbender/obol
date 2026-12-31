@@ -15,7 +15,7 @@ RUN blood --version && blood pkg fetch
 
 FROM toolchain AS wasm
 WORKDIR /src/wasm
-COPY wasm/package.blood wasm/*.blood wasm/*.js wasm/index.html wasm/styles.css wasm/build.sh ./
+COPY wasm/package.blood wasm/*.blood wasm/*.js wasm/index.html wasm/favicon.svg wasm/styles.css wasm/build.sh ./
 RUN ./build.sh && test -s dist/obol.wasm && test -s dist/index.html
 
 FROM toolchain AS build

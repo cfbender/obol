@@ -25,15 +25,6 @@ priv fn render_specimen(c1: str, c2: str, c3: str) -> str {
     "<span class=\"specimen\" aria-hidden=\"true\"><i style=\"background:$c1\"></i><i style=\"background:$c2\"></i><i style=\"background:$c3\"></i></span>"
 }
 
-priv fn render_active_specimen(id: str) -> str {
-    if id == "prussian-folio" { return render_specimen("#f3f5f8", "#184a88", "#a62924") }
-    if id == "celadon-mint" { return render_specimen("#eef3ef", "#1b5f3d", "#9e3322") }
-    if id == "corinth-obsidian" { return render_specimen("#141311", "#e0ae52", "#f08070") }
-    if id == "byzantine-plum" { return render_specimen("#17131a", "#e39c5c", "#f37d86") }
-    if id == "nautilus-slate" { return render_specimen("#10171f", "#52cfc6", "#f48374") }
-    render_specimen("#f5f0e5", "#165c50", "#9e2b22")
-}
-
 priv struct PaletteSpec {
     id: str,
     name: str,
@@ -46,8 +37,8 @@ priv struct PaletteSpec {
 priv fn render_palette_option(active: str, p: PaletteSpec) -> str {
     let is_active = active == p.id
     let cls = if is_active { "palette-opt active" } else { "palette-opt" }
-    let checked = if is_active { "true" } else { "false" }
-    let out = "<button type=\"button\" role=\"menuitemradio\" aria-checked=\"$checked\" class=\"$cls\" data-action=\"set_palette\" data-value=\"${p.id}\">"
+    let pressed = if is_active { "true" } else { "false" }
+    let out = "<button type=\"button\" aria-pressed=\"$pressed\" class=\"$cls\" data-action=\"set_palette\" data-value=\"${p.id}\">"
     out.push(render_specimen(p.c1, p.c2, p.c3))
     out.push("<span class=\"palette-opt-meta\"><span class=\"palette-opt-name\">${p.name}</span><span class=\"palette-opt-note\">${p.note}</span></span>")
     if is_active {
@@ -57,38 +48,27 @@ priv fn render_palette_option(active: str, p: PaletteSpec) -> str {
     out
 }
 
-priv fn render_palette_switcher(s: AppState) -> str {
-    let exp = if s.palette_menu_open { "true" } else { "false" }
-    let active_name = palette_display_name(s.palette)
-    let out = "<div class=\"palette-wrap\">"
-    out.push("<button type=\"button\" class=\"palette-btn\" data-action=\"toggle_palette_menu\" aria-haspopup=\"menu\" aria-expanded=\"$exp\" aria-label=\"Color palette: $active_name\">")
-    out.push(render_active_specimen(s.palette))
-    out.push("<span class=\"palette-label\">$active_name</span>")
-    out.push("<span class=\"palette-caret\" aria-hidden=\"true\">&#9662;</span>")
-    out.push("</button>")
-    if s.palette_menu_open {
-        let light_editions: Vec<PaletteSpec> = [
-            PaletteSpec { id: "attic-vellum", name: "Attic Vellum", note: "Parchment, verdigris", c1: "#f5f0e5", c2: "#165c50", c3: "#9e2b22" },
-            PaletteSpec { id: "prussian-folio", name: "Prussian Folio", note: "Cotton paper, Prussian blue", c1: "#f3f5f8", c2: "#184a88", c3: "#a62924" },
-            PaletteSpec { id: "celadon-mint", name: "Celadon Mint", note: "Mineral celadon, forest jade", c1: "#eef3ef", c2: "#1b5f3d", c3: "#9e3322" },
-        ]
-        let dark_editions: Vec<PaletteSpec> = [
-            PaletteSpec { id: "corinth-obsidian", name: "Corinth Obsidian", note: "Volcanic slate, electrum gold", c1: "#141311", c2: "#e0ae52", c3: "#f08070" },
-            PaletteSpec { id: "byzantine-plum", name: "Byzantine Plum", note: "Aubergine charcoal, copper", c1: "#17131a", c2: "#e39c5c", c3: "#f37d86" },
-            PaletteSpec { id: "nautilus-slate", name: "Nautilus Slate", note: "Maritime slate, patina teal", c1: "#10171f", c2: "#52cfc6", c3: "#f48374" },
-        ]
-        out.push("<div class=\"palette-menu\" role=\"menu\" aria-label=\"Mintmark palettes\">")
-        out.push("<div class=\"palette-group\"><div class=\"palette-group-label\">Light editions</div>")
-        for p in light_editions {
-            out.push(render_palette_option(s.palette, p))
-        }
-        out.push("</div><div class=\"palette-group\"><div class=\"palette-group-label\">Dark editions</div>")
-        for p in dark_editions {
-            out.push(render_palette_option(s.palette, p))
-        }
-        out.push("</div></div>")
+priv fn render_palette_picker(s: AppState) -> str {
+    let light_editions: Vec<PaletteSpec> = [
+        PaletteSpec { id: "attic-vellum", name: "Attic Vellum", note: "Parchment, verdigris", c1: "#f5f0e5", c2: "#165c50", c3: "#9e2b22" },
+        PaletteSpec { id: "prussian-folio", name: "Prussian Folio", note: "Cotton paper, Prussian blue", c1: "#f3f5f8", c2: "#184a88", c3: "#a62924" },
+        PaletteSpec { id: "celadon-mint", name: "Celadon Mint", note: "Mineral celadon, forest jade", c1: "#eef3ef", c2: "#1b5f3d", c3: "#9e3322" },
+    ]
+    let dark_editions: Vec<PaletteSpec> = [
+        PaletteSpec { id: "corinth-obsidian", name: "Corinth Obsidian", note: "Volcanic slate, electrum gold", c1: "#141311", c2: "#e0ae52", c3: "#f08070" },
+        PaletteSpec { id: "byzantine-plum", name: "Byzantine Plum", note: "Aubergine charcoal, copper", c1: "#17131a", c2: "#e39c5c", c3: "#f37d86" },
+        PaletteSpec { id: "nautilus-slate", name: "Nautilus Slate", note: "Maritime slate, patina teal", c1: "#10171f", c2: "#52cfc6", c3: "#f48374" },
+    ]
+    let out = "<div class=\"palette-panel\" role=\"group\" aria-label=\"Mintmark palettes\">"
+    out.push("<div class=\"palette-group\"><div class=\"palette-group-label\">Light editions</div><div class=\"palette-grid\">")
+    for p in light_editions {
+        out.push(render_palette_option(s.palette, p))
     }
-    out.push("</div>")
+    out.push("</div></div><div class=\"palette-group\"><div class=\"palette-group-label\">Dark editions</div><div class=\"palette-grid\">")
+    for p in dark_editions {
+        out.push(render_palette_option(s.palette, p))
+    }
+    out.push("</div></div></div>")
     out
 }
 
@@ -112,12 +92,12 @@ priv fn render_nav(s: AppState) -> str {
     let ac_cls = if s.route == "/accounts" { "nav-btn active" } else { "nav-btn" }
     let tx_cls = if s.route == "/transactions" { "nav-btn active" } else { "nav-btn" }
     let pl_cls = if s.route == "/plan" { "nav-btn active" } else { "nav-btn" }
-    let sy_cls = if s.route == "/sync" { "nav-btn active" } else { "nav-btn" }
+    let st_cls = if s.route == "/settings" { "nav-btn settings-nav active" } else { "nav-btn settings-nav" }
     let ov_cur = if s.route == "/" { " aria-current=\"page\"" } else { "" }
     let ac_cur = if s.route == "/accounts" { " aria-current=\"page\"" } else { "" }
     let tx_cur = if s.route == "/transactions" { " aria-current=\"page\"" } else { "" }
     let pl_cur = if s.route == "/plan" { " aria-current=\"page\"" } else { "" }
-    let sy_cur = if s.route == "/sync" { " aria-current=\"page\"" } else { "" }
+    let st_cur = if s.route == "/settings" { " aria-current=\"page\"" } else { "" }
 
     let out = "<header class=\"topbar\"><div class=\"topbar-inner\"><div class=\"topbar-left\">"
     out.push("<a href=\"/\" class=\"brand\" data-nav=\"/\"><svg class=\"coin-mark\" viewBox=\"0 0 24 24\" fill=\"none\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"9.5\" stroke=\"currentColor\" stroke-width=\"1.75\"/><circle cx=\"12\" cy=\"12\" r=\"5.5\" stroke=\"currentColor\" stroke-width=\"1.1\" stroke-dasharray=\"2 1.8\"/><path d=\"M12 8.2v7.6M9.5 12h5\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"/></svg><span>Obol</span></a>")
@@ -130,13 +110,13 @@ priv fn render_nav(s: AppState) -> str {
     }
     out.push("</a>")
     out.push("<a href=\"/plan\" class=\"$pl_cls\" data-nav=\"/plan\"$pl_cur>Plan</a>")
-    out.push("<a href=\"/sync\" class=\"$sy_cls\" data-nav=\"/sync\"$sy_cur>Sync")
+    out.push("</nav></div>")
+    out.push("<div class=\"topbar-right\">")
+    out.push("<a href=\"/settings\" class=\"$st_cls\" data-nav=\"/settings\"$st_cur><svg class=\"nav-icon\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M3 5.5h4.5M11.5 5.5H17M3 10h8.5M15.5 10H17M3 14.5h2.5M9.5 14.5H17\" stroke=\"currentColor\" stroke-width=\"1.5\" stroke-linecap=\"round\"/><circle cx=\"9.5\" cy=\"5.5\" r=\"2\" stroke=\"currentColor\" stroke-width=\"1.5\"/><circle cx=\"13.5\" cy=\"10\" r=\"2\" stroke=\"currentColor\" stroke-width=\"1.5\"/><circle cx=\"7.5\" cy=\"14.5\" r=\"2\" stroke=\"currentColor\" stroke-width=\"1.5\"/></svg><span>Settings</span>")
     if reauth_count > 0 {
         out.push(" <span class=\"nav-count num\" aria-label=\"$reauth_count connection alerts\">$reauth_count</span>")
     }
-    out.push("</a></nav></div>")
-    out.push("<div class=\"topbar-right\">")
-    out.push(render_palette_switcher(s))
+    out.push("</a>")
     out.push("</div></div></header>")
     if !s.flash.is_empty() {
         let fcls = if s.flash_error { "flash-banner flash-err" } else { "flash-banner flash-ok" }
@@ -168,7 +148,7 @@ priv fn render_reauth_banner(s: AppState) -> str {
     let out = "<div class=\"state-block state-warn\" role=\"alert\"><div>"
     out.push("<div class=\"state-title\">${escape_html(title)}</div>")
     out.push("<div class=\"state-msg\">${escape_html(detail)}</div>")
-    out.push("</div><a href=\"/sync\" class=\"btn-subtle\" data-nav=\"/sync\">View connections</a></div>")
+    out.push("</div><a href=\"/settings\" class=\"btn-subtle\" data-nav=\"/settings\">View connections</a></div>")
     out
 }
 
@@ -330,7 +310,7 @@ priv fn render_accounts(s: AppState) -> str {
     out.push("</div></section>")
 
     if s.accounts.accounts.is_empty() {
-        out.push("<div class=\"state-block\"><div class=\"state-msg\">No accounts imported yet. Import a Monarch transactions or balances CSV to populate your balance sheet.</div></div>")
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">No accounts imported yet. Import a Monarch transactions or balances CSV in Settings to populate your balance sheet.</div><a href=\"/settings\" class=\"btn-subtle\" data-nav=\"/settings\">Import data</a></div>")
         return out
     }
     out.push("<div class=\"acct-groups\">")
@@ -572,9 +552,9 @@ priv fn format_inst_status(st: str) -> str {
     "Healthy"
 }
 
-priv fn render_sync_page(s: AppState) -> str {
+priv fn render_settings_page(s: AppState) -> str {
     let out = "<section class=\"ledger-section\">"
-    out.push("<div class=\"page-head\"><h1 class=\"page-title\">Sync and rules</h1><div class=\"field-actions\">")
+    out.push("<div class=\"page-head\"><h1 class=\"page-title\">Settings</h1><div class=\"field-actions\">")
     if s.sync_status.simplefin_configured {
         let dis = if s.syncing { " disabled" } else { "" }
         let lbl = if s.syncing { "Syncing..." } else { "Sync now" }
@@ -582,6 +562,51 @@ priv fn render_sync_page(s: AppState) -> str {
     } else {
         out.push("<span class=\"section-meta\">SimpleFIN secret file not configured</span>")
     }
+    out.push("</div></div>")
+
+    // Appearance / Mintmarks palette selector
+    let active_pal = palette_display_name(s.palette)
+    out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">Appearance</h2><span class=\"section-meta\">$active_pal</span></div>")
+    out.push(render_palette_picker(s))
+    out.push("</div>")
+
+    // Data import section (Monarch Money & PayPal)
+    let imp_dis = if s.importing { " disabled" } else { "" }
+    let imp_cls = if s.importing { " upload-btn is-busy" } else { " upload-btn" }
+    let tx_lbl = if s.importing { "Importing..." } else { "Choose transactions CSV" }
+    let bal_lbl = if s.importing { "Importing..." } else { "Choose balances CSV" }
+    let pp_lbl = if s.importing { "Importing..." } else { "Choose PayPal CSV" }
+    let neg_chk = if s.monarch_bal_negate { " checked" } else { "" }
+
+    out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">Data import</h2><span class=\"section-meta\">Monarch Money and PayPal CSV</span></div>")
+    out.push("<div class=\"import-list\">")
+
+    // Monarch transactions CSV
+    out.push("<div class=\"import-row\">")
+    out.push("<div class=\"import-info\"><div class=\"acct-name\">Monarch transactions CSV</div><div class=\"state-msg\">Imports accounts, categories, tags, merchants, and notes. Re-importing the same file is idempotent.</div></div>")
+    out.push("<label class=\"btn-primary$imp_cls\"><span>$tx_lbl</span><input type=\"file\" accept=\".csv,text/csv\" class=\"sr-only\" data-file=\"import_monarch_tx_csv\"$imp_dis/></label>")
+    out.push("</div>")
+
+    // Monarch balances CSV
+    out.push("<div class=\"import-row import-row-stack\">")
+    out.push("<div class=\"import-info\"><div class=\"acct-name\">Monarch balance history CSV</div><div class=\"state-msg\">Populates net worth snapshots from combined (<code>Date, Amount, Account</code>) or per-account (<code>Date, Balance</code>) exports.</div></div>")
+    out.push("<div class=\"import-controls\">")
+    out.push("<label class=\"field\"><span>Account name (per-account CSV only)</span><input type=\"text\" list=\"obol-import-accounts\" data-input=\"monarch_bal_account\" value=\"${escape_html(s.monarch_bal_account)}\" placeholder=\"Optional for combined CSV\"/></label>")
+    out.push("<datalist id=\"obol-import-accounts\">")
+    for a in s.accounts.accounts {
+        out.push("<option value=\"${escape_html(a.display_name)}\"></option>")
+    }
+    out.push("</datalist>")
+    out.push("<label class=\"rollover-toggle import-check\"><input type=\"checkbox\" data-change=\"monarch_bal_negate\"$neg_chk/><span>Negate amounts (positive debt)</span></label>")
+    out.push("<label class=\"btn-subtle$imp_cls\"><span>$bal_lbl</span><input type=\"file\" accept=\".csv,text/csv\" class=\"sr-only\" data-file=\"import_monarch_balances_csv\"$imp_dis/></label>")
+    out.push("</div></div>")
+
+    // PayPal CSV
+    out.push("<div class=\"import-row\">")
+    out.push("<div class=\"import-info\"><div class=\"acct-name\">PayPal Activity CSV</div><div class=\"state-msg\">Keeps PayPal balances and purchases in sync alongside SimpleFIN. Idempotent by Transaction ID.</div></div>")
+    out.push("<label class=\"btn-subtle$imp_cls\"><span>$pp_lbl</span><input type=\"file\" accept=\".csv,text/csv\" class=\"sr-only\" data-file=\"import_paypal_csv\"$imp_dis/></label>")
+    out.push("</div>")
+
     out.push("</div></div>")
 
     // Institutions section
@@ -620,13 +645,6 @@ priv fn render_sync_page(s: AppState) -> str {
         out.push("</div>")
     }
     out.push("</div>")
-
-    // PayPal CSV upload section
-    out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">PayPal CSV import</h2><span class=\"section-meta\">Idempotent by Transaction ID</span></div>")
-    out.push("<div class=\"upload-band\">")
-    out.push("<div class=\"state-msg\">Upload an Activity CSV export from PayPal to keep PayPal balances and purchases in sync alongside SimpleFIN.</div>")
-    out.push("<label class=\"btn-subtle upload-btn\"><span>Choose PayPal CSV</span><input type=\"file\" accept=\".csv,text/csv\" class=\"sr-only\" data-file=\"import_paypal_csv\"/></label>")
-    out.push("</div></div>")
 
     // Auto-categorization rules section
     out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">Auto-categorization rules</h2>")
@@ -869,8 +887,8 @@ pub fn render_app(s: AppState) -> str {
         out.push(render_transactions(s))
     } else if s.route == "/plan" {
         out.push(render_plan_page(s))
-    } else if s.route == "/sync" {
-        out.push(render_sync_page(s))
+    } else if s.route == "/settings" {
+        out.push(render_settings_page(s))
     } else {
         out.push(render_overview(s))
     }

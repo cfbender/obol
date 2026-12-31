@@ -668,10 +668,10 @@ pub fn reconcile_batch(mut db: bsqlite.Database, batch: SyncBatch, now_s: i64) -
                     continue
                 }
 
-                // Step 3: Adopt overlapping Monarch CSV row (same account, date, exact cents, no external_id)
+                // Step 3: Adopt overlapping Monarch CSV row (same account, date, exact cents, monarch or null external_id)
                 if !tx.external_id.trim().is_empty() {
                     let overlap = db.query_params(
-                        "SELECT id FROM transactions WHERE account_id = ? AND external_id IS NULL AND import_source = 'monarch_csv' AND date = ? AND amount_cents = ? LIMIT 1",
+                        "SELECT id FROM transactions WHERE account_id = ? AND (external_id IS NULL OR external_id LIKE 'monarch:%') AND import_source = 'monarch_csv' AND date = ? AND amount_cents = ? ORDER BY id ASC LIMIT 1",
                         [
                             bsqlite.OwnedVal.Int(acct_id),
                             bsqlite.OwnedVal.text(tx_date),

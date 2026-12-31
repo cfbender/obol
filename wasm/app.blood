@@ -236,6 +236,18 @@ pub struct PaypalUploadPayload {
 }
 
 @derive(std.Json)
+pub struct MonarchTxUploadPayload {
+    pub csv: str = "",
+}
+
+@derive(std.Json)
+pub struct MonarchBalancesUploadPayload {
+    pub csv: str = "",
+    pub account_name: str = "",
+    pub negate: bool = false,
+}
+
+@derive(std.Json)
 pub struct SyncReportView {
     pub status: str = "",
     pub accounts_seen: i64 = 0,
@@ -251,6 +263,8 @@ pub struct ImportReportView {
     pub rows_read: i64 = 0,
     pub rows_added: i64 = 0,
     pub rows_skipped: i64 = 0,
+    pub accounts_created: i64 = 0,
+    pub categories_created: i64 = 0,
 }
 
 @derive(Copy, std.Json)
@@ -400,7 +414,6 @@ pub struct RuleDraft {
 pub struct AppState {
     pub route: str = "/",
     pub palette: str = "attic-vellum",
-    pub palette_menu_open: bool = false,
     pub nw_range: str = "all",
     pub accounts: AccountsResponse = AccountsResponse {},
     pub categories: CategoriesResponse = CategoriesResponse {},
@@ -412,6 +425,9 @@ pub struct AppState {
     pub rules: RulesListView = RulesListView {},
     pub rule_draft: RuleDraft = RuleDraft {},
     pub syncing: bool = false,
+    pub importing: bool = false,
+    pub monarch_bal_account: str = "",
+    pub monarch_bal_negate: bool = false,
     pub budget_month: str = "",
     pub budgets: BudgetMonthView = BudgetMonthView {},
     pub recurring: RecurringListWeb = RecurringListWeb {},
@@ -444,7 +460,7 @@ priv fn normalize_route(path: str) -> str {
     if path == "/accounts" { return "/accounts" }
     if path == "/transactions" { return "/transactions" }
     if path == "/plan" { return "/plan" }
-    if path == "/sync" { return "/sync" }
+    if path == "/settings" || path == "/sync" { return "/settings" }
     "/"
 }
 
@@ -652,6 +668,9 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
             s.loaded = true
         } else {
             if a.kind == "sync_run" { s.syncing = false }
+            if a.kind == "paypal_import" || a.kind == "monarch_tx_import" || a.kind == "monarch_balances_import" {
+                s.importing = false
+            }
             s.flash = msg.clone()
             s.flash_error = true
             if s.editor is .Some(orig) {
@@ -802,8 +821,23 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
             queue_initial_fetches(s, mut f)
         }
     } else if a.kind == "paypal_import" {
+        s.importing = false
         if (try std.json.decode<ImportReportView>(a.payload)).ok() is .Some(rep) {
             s.flash = "PayPal CSV imported: ${rep.rows_added} added, ${rep.rows_skipped} skipped"
+            s.flash_error = false
+            queue_initial_fetches(s, mut f)
+        }
+    } else if a.kind == "monarch_tx_import" {
+        s.importing = false
+        if (try std.json.decode<ImportReportView>(a.payload)).ok() is .Some(rep) {
+            s.flash = "Monarch transactions imported: ${rep.rows_added} added, ${rep.rows_skipped} skipped, ${rep.accounts_created} accounts created"
+            s.flash_error = false
+            queue_initial_fetches(s, mut f)
+        }
+    } else if a.kind == "monarch_balances_import" {
+        s.importing = false
+        if (try std.json.decode<ImportReportView>(a.payload)).ok() is .Some(rep) {
+            s.flash = "Monarch balances imported: ${rep.rows_added} snapshots upserted, ${rep.accounts_created} accounts created"
             s.flash_error = false
             queue_initial_fetches(s, mut f)
         }
@@ -866,23 +900,13 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
         let next = normalize_route(a.path)
         s.route = next.clone()
         s.editor = .None
-        s.palette_menu_open = false
         s.flash = ""
         f.push_url = move next
-    } else if a.action == "toggle_palette_menu" {
-        s.palette_menu_open = !s.palette_menu_open
-    } else if a.action == "close_palette_menu" {
-        s.palette_menu_open = false
     } else if a.action == "set_palette" {
         s.palette = normalize_palette(a.value)
-        s.palette_menu_open = false
         f.palette = s.palette.clone()
     } else if a.action == "escape" {
-        if s.palette_menu_open {
-            s.palette_menu_open = false
-        } else {
-            s.editor = .None
-        }
+        s.editor = .None
     } else if a.action == "retry_load" {
         let queued = false
         if !s.accounts_error.is_empty() {
@@ -1087,12 +1111,41 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
             })
         }
     } else if a.action == "import_paypal_csv" {
-        if !a.value.trim().is_empty() {
+        if !a.value.trim().is_empty() && !s.importing {
+            s.importing = true
             f.requests.push(HttpCommand {
                 kind: "paypal_import",
                 method: "POST",
                 path: "/api/v1/imports/paypal",
                 body: std.json.encode(PaypalUploadPayload { csv: a.value.clone(), account_name: "PayPal" }),
+            })
+        }
+    } else if a.action == "monarch_bal_account" {
+        s.monarch_bal_account = a.value.clone()
+    } else if a.action == "monarch_bal_negate" {
+        s.monarch_bal_negate = a.flag
+    } else if a.action == "import_monarch_tx_csv" {
+        if !a.value.trim().is_empty() && !s.importing {
+            s.importing = true
+            f.requests.push(HttpCommand {
+                kind: "monarch_tx_import",
+                method: "POST",
+                path: "/api/v1/imports/monarch/transactions",
+                body: std.json.encode(MonarchTxUploadPayload { csv: a.value.clone() }),
+            })
+        }
+    } else if a.action == "import_monarch_balances_csv" {
+        if !a.value.trim().is_empty() && !s.importing {
+            s.importing = true
+            f.requests.push(HttpCommand {
+                kind: "monarch_balances_import",
+                method: "POST",
+                path: "/api/v1/imports/monarch/balances",
+                body: std.json.encode(MonarchBalancesUploadPayload {
+                    csv: a.value.clone(),
+                    account_name: s.monarch_bal_account.trim(),
+                    negate: s.monarch_bal_negate,
+                }),
             })
         }
     } else if a.action == "rule_priority" {
@@ -1152,7 +1205,6 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
         s.filter_search = ""
         s.route = "/transactions"
         s.editor = .None
-        s.palette_menu_open = false
         f.push_url = "/transactions"
         queue_tx_fetch(s, mut f)
     } else if a.action == "open_review_queue" {
@@ -1162,7 +1214,6 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
         s.filter_search = ""
         s.route = "/transactions"
         s.editor = .None
-        s.palette_menu_open = false
         f.push_url = "/transactions"
         queue_tx_fetch(s, mut f)
     } else if a.action == "set_nw_range" {

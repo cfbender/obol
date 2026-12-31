@@ -700,3 +700,166 @@ test "recurring detection 30-day forecast and holdings upsert compute totals acc
     assert list_holdings(mut db)?.holdings.is_empty()
     }
 }
+
+test "simplefin sync adopts overlapping monarch csv transactions without duplicating" {
+    provide { std.sys.Host } {
+        let now_s: i64 = 1798502400
+        let db = open_memory_db(now_s)?
+        defer db.close()
+
+        // Import Monarch CSV including two genuine same-day duplicate purchases
+        let csv_data = r#"Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags
+2026-12-20,Blue Bottle,Coffee,Chase Freedom,BLUE BOTTLE #1,Morning latte,-5.75,Caffeine
+2026-12-20,Blue Bottle,Coffee,Chase Freedom,BLUE BOTTLE #1,Afternoon latte,-5.75,Caffeine
+2026-12-21,Trader Joe's,Groceries,Chase Freedom,TRADER JOES #102,Weekly groceries,-84.20,Food
+"#
+        let imp = import_monarch_transactions(mut db, std.bytes.of_str(csv_data), now_s - 3600)?
+        assert imp.rows_added == 3
+        assert imp.accounts_created == 1
+
+        let batch = SyncBatch {
+            provider: "simplefin",
+            accounts: [
+                SyncAccount {
+                    institution_external_id: "chase",
+                    institution_name: "Chase",
+                    institution_domain: "chase.com",
+                    external_id: "sf-acct-1",
+                    name: "Chase Freedom",
+                    account_type: "credit",
+                    currency: "USD",
+                    balance_cents: .Some(-11000),
+                    balance_date: "2026-12-22",
+                    transactions: [
+                        SyncTransaction {
+                            external_id: "sf-tx-1",
+                            date: "2026-12-20",
+                            posted_date: "2026-12-20",
+                            amount_cents: -575,
+                            merchant_name: "BLUE BOTTLE COFFEE",
+                            raw_description: "BLUE BOTTLE COFFEE",
+                        },
+                        SyncTransaction {
+                            external_id: "sf-tx-2",
+                            date: "2026-12-20",
+                            posted_date: "2026-12-20",
+                            amount_cents: -575,
+                            merchant_name: "BLUE BOTTLE COFFEE",
+                            raw_description: "BLUE BOTTLE COFFEE",
+                        },
+                        SyncTransaction {
+                            external_id: "sf-tx-3",
+                            date: "2026-12-21",
+                            posted_date: "2026-12-21",
+                            amount_cents: -8420,
+                            merchant_name: "TRADER JOES",
+                            raw_description: "TRADER JOES",
+                        },
+                        SyncTransaction {
+                            external_id: "sf-tx-4",
+                            date: "2026-12-22",
+                            posted_date: "2026-12-22",
+                            amount_cents: -1430,
+                            merchant_name: "Sweetgreen",
+                            raw_description: "SWEETGREEN",
+                        },
+                    ],
+                },
+            ],
+        }
+
+        let rep1 = reconcile_batch(mut db, batch.clone(), now_s)?
+        assert rep1.accounts_seen == 1
+        assert rep1.tx_updated == 3
+        assert rep1.tx_added == 1
+
+        let accts = list_accounts(mut db)?
+        assert accts.accounts.len() == 1
+
+        let txs = list_transactions(mut db, TxFilter { limit: 50, offset: 0 })?
+        assert txs.total == 4
+
+        // Verify Monarch categorization, merchant names, notes, and tags survived adoption
+        let saw_tjs = false
+        let coffee_count: i64 = 0
+        for t in txs.transactions {
+            if t.amount_cents == -8420 {
+                assert t.merchant_name == "Trader Joe's"
+                assert t.category_name == "Groceries"
+                assert t.notes == "Weekly groceries"
+                assert t.tags.len() == 1 && t.tags[0] == "Food"
+                saw_tjs = true
+            }
+            if t.amount_cents == -575 {
+                assert t.merchant_name == "Blue Bottle"
+                assert t.category_name == "Coffee"
+                coffee_count = coffee_count + 1
+            }
+        }
+        assert saw_tjs
+        assert coffee_count == 2
+
+        // Second sync with the same SimpleFIN batch is idempotent via exact external_id match
+        let rep2 = reconcile_batch(mut db, batch, now_s + 60)?
+        assert rep2.tx_added == 0
+        assert rep2.tx_updated == 4
+        assert list_transactions(mut db, TxFilter { limit: 50, offset: 0 })?.total == 4
+    }
+}
+
+test "http monarch import endpoints and favicon route work" {
+    provide { std.sys.Host } {
+        let now_s: i64 = 1798502400
+        let db_path = "/tmp/obol_monarch_http_test.db"
+        let _ = try std.sys.Fs.remove(db_path)
+        defer { let _ = try std.sys.Fs.remove(db_path) }
+        {
+            let db = open_db(db_path, now_s)?
+            db.close()
+        }
+
+        provide { OpenSSL } {
+        provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: "./wasm" }) } {
+            let fav = http.call(.Get, "/favicon.svg")
+            assert fav.status == 200
+            let fav_body = std.text.from_utf8_slice(fav.body.as_bytes())?
+            assert fav_body.contains("<svg")
+
+            let settings = http.call(.Get, "/settings")
+            assert settings.status == 200
+
+            let hdrs = "X-Obol-Client: web\r\nContent-Type: application/json\r\n"
+            let tx_resp = http.call(
+                .Post,
+                "/api/v1/imports/monarch/transactions",
+                hdrs,
+                std.json.encode(MonarchTxImportRequest {
+                    csv: "Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags\n2026-12-10,Whole Foods,Groceries,Chase Freedom,WHOLEFDS,,-48.50,Food\n",
+                }),
+            )
+            assert tx_resp.status == 200
+            let tx_body = std.text.from_utf8_slice(tx_resp.body.as_bytes())?
+            assert tx_body.contains("\"rows_added\":1")
+
+            let bal_resp = http.call(
+                .Post,
+                "/api/v1/imports/monarch/balances",
+                hdrs,
+                std.json.encode(MonarchBalancesImportRequest {
+                    csv: "Date,Balance\n2026-12-10,48.50\n",
+                    account_name: "Chase Freedom",
+                    negate: true,
+                }),
+            )
+            assert bal_resp.status == 200
+            let bal_body = std.text.from_utf8_slice(bal_resp.body.as_bytes())?
+            assert bal_body.contains("\"rows_added\":1")
+
+            let accts = http.call(.Get, "/api/v1/accounts")
+            assert accts.status == 200
+            let accts_body = std.text.from_utf8_slice(accts.body.as_bytes())?
+            assert accts_body.contains("-4850")
+        }
+        }
+    }
+}

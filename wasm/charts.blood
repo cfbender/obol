@@ -25,7 +25,7 @@ priv fn scale_y(val: i64, min_v: i64, max_v: i64, top: i64, plot_h: i64) -> i64 
 
 pub fn render_net_worth_svg(points: Vec<NetWorthPoint>) -> str {
     if points.is_empty() {
-        return "<div class=\"state-block\"><div class=\"state-msg\">No balance snapshots yet. Import a Monarch balances CSV to plot net worth.</div></div>"
+        return "<div class=\"state-block\"><div class=\"state-msg\">No balance snapshots yet. Import a Monarch balances CSV in Settings to plot net worth.</div></div>"
     }
     let w: i64 = 640
     let h: i64 = 232

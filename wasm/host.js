@@ -148,14 +148,11 @@ root.addEventListener('click', (e) => {
     });
     return;
   }
-  if (!e.target.closest('.palette-wrap') && root.querySelector('.palette-menu')) {
-    send({ action: 'close_palette_menu' });
-  }
 });
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    if (root.querySelector('.palette-menu') || root.querySelector('.editor-row')) {
+    if (root.querySelector('.editor-row')) {
       send({ action: 'escape' });
     }
   }

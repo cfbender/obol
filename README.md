@@ -35,7 +35,7 @@ blood build obol.main --release -o obol
   --sync-interval-hours 12
 ```
 
-Open `http://127.0.0.1:8080/` for the Blood-to-Wasm ledger (Ledger, Accounts & holdings, Transactions, Plan, Sync & rules, and 6 Mintmarks palettes).
+Open `http://127.0.0.1:8080/` for the Blood-to-Wasm ledger (Ledger, Accounts & holdings, Transactions, Plan, and Settings with Appearance, Monarch/PayPal CSV import, SimpleFIN sync, and auto-categorization rules).
 
 For per-account Monarch balance exports where credit card or loan debt is listed as a positive number:
 
@@ -61,7 +61,7 @@ docker compose -f deploy/compose.yaml up -d
 
 ## HTTP API
 
-- `GET /`, `/accounts`, `/transactions`, `/plan`, `/sync`, `/assets/*` (Blood Wasm dashboard)
+- `GET /`, `/accounts`, `/transactions`, `/plan`, `/settings`, `/favicon.svg`, `/assets/*` (Blood Wasm dashboard)
 - `GET /healthz`
 - `GET /api/v1/accounts`
 - `GET /api/v1/categories`
@@ -75,5 +75,7 @@ docker compose -f deploy/compose.yaml up -d
 - `GET /api/v1/holdings`, `POST /api/v1/holdings`, `DELETE /api/v1/holdings/{id}` (mutations require `X-Obol-Client: web`)
 - `GET /api/v1/sync/status` (institution health, `needs_reauth` alerts, recent sync runs)
 - `POST /api/v1/sync/run` (`{ "days": 30 }`; requires `X-Obol-Client: web`)
+- `POST /api/v1/imports/monarch/transactions` (`{ "csv": "..." }`; requires `X-Obol-Client: web`)
+- `POST /api/v1/imports/monarch/balances` (`{ "csv": "...", "account_name": "", "negate": false }`; requires `X-Obol-Client: web`)
 - `POST /api/v1/imports/paypal` (`{ "csv": "...", "account_name": "PayPal" }`; requires `X-Obol-Client: web`)
 - `GET /api/v1/rules`, `POST /api/v1/rules`, `DELETE /api/v1/rules/{id}`, `POST /api/v1/rules/apply` (mutations require `X-Obol-Client: web`)

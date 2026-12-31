@@ -50,7 +50,7 @@ test "reducer drives navigation filters inline category edit and split validatio
     let boot = reduce_action(mut s, ActionInput { action: "init", path: "/", value: "corinth-obsidian" })
     assert boot.requests.len() == 11
     assert boot.palette == "corinth-obsidian"
-    assert boot.html.contains("Corinth Obsidian")
+    assert boot.html.contains("Settings")
 
     // Load sample accounts, categories, and one transaction
     let _ = reduce_action(mut s, ActionInput {
@@ -98,18 +98,10 @@ test "reducer drives navigation filters inline category edit and split validatio
     assert !esc.html.contains("editor-band")
 }
 
-test "palette switcher and failed load error retry states work" {
+test "settings palette picker and failed load error retry states work" {
     let s = AppState {}
     let _ = reduce_action(mut s, ActionInput { action: "init", path: "/accounts", value: "unknown-id" })
     assert s.palette == "attic-vellum"
-
-    let opened = reduce_action(mut s, ActionInput { action: "toggle_palette_menu" })
-    assert opened.html.contains("Byzantine Plum")
-    assert opened.html.contains("Prussian Folio")
-
-    let picked = reduce_action(mut s, ActionInput { action: "set_palette", value: "byzantine-plum" })
-    assert picked.palette == "byzantine-plum"
-    assert !picked.html.contains("palette-menu")
 
     // Failed accounts load shows error state with Try again instead of empty state
     let failed = reduce_action(mut s, ActionInput {
@@ -126,9 +118,19 @@ test "palette switcher and failed load error retry states work" {
     let retried = reduce_action(mut s, ActionInput { action: "retry_load" })
     assert retried.requests.len() == 1
     assert retried.requests[0].kind == "accounts"
+
+    // Palette picker lives inline on Settings page
+    let settings = reduce_action(mut s, ActionInput { action: "navigate", path: "/settings" })
+    assert settings.push_url == "/settings"
+    assert settings.html.contains("Byzantine Plum")
+    assert settings.html.contains("Prussian Folio")
+
+    let picked = reduce_action(mut s, ActionInput { action: "set_palette", value: "byzantine-plum" })
+    assert picked.palette == "byzantine-plum"
+    assert picked.html.contains("Byzantine Plum")
 }
 
-test "sync page shows reauth banner creates rules and uploads paypal csv" {
+test "settings page shows reauth banner creates rules and uploads monarch and paypal csvs" {
     let s = AppState {}
     let _ = reduce_action(mut s, ActionInput { action: "init", path: "/" })
     let st = reduce_action(mut s, ActionInput {
@@ -140,8 +142,9 @@ test "sync page shows reauth banner creates rules and uploads paypal csv" {
     assert st.html.contains("Optum Bank needs attention")
     assert st.html.contains("MFA expired")
 
+    // Legacy /sync path redirects cleanly to /settings
     let nav = reduce_action(mut s, ActionInput { action: "navigate", path: "/sync" })
-    assert nav.push_url == "/sync"
+    assert nav.push_url == "/settings"
     assert nav.html.contains("Sync now")
     assert nav.html.contains("Needs reauth")
 
@@ -156,6 +159,33 @@ test "sync page shows reauth banner creates rules and uploads paypal csv" {
     assert created.requests.len() == 1
     assert created.requests[0].method == "POST"
     assert created.requests[0].path == "/api/v1/rules"
+
+    // Monarch transactions CSV upload emits POST /api/v1/imports/monarch/transactions
+    let mtx = reduce_action(mut s, ActionInput { action: "import_monarch_tx_csv", value: "Date,Amount\n2026-12-15,-9.99\n" })
+    assert mtx.requests.len() == 1
+    assert mtx.requests[0].path == "/api/v1/imports/monarch/transactions"
+    let mtx_done = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "monarch_tx_import",
+        ok: true,
+        payload: "{\"rows_read\":1,\"rows_added\":1,\"rows_skipped\":0,\"accounts_created\":1,\"categories_created\":0}",
+    })
+    assert mtx_done.html.contains("Monarch transactions imported: 1 added")
+
+    // Monarch balances CSV upload forwards account name and negate option
+    let _ = reduce_action(mut s, ActionInput { action: "monarch_bal_account", value: "Chase Sapphire Reserve" })
+    let _ = reduce_action(mut s, ActionInput { action: "monarch_bal_negate", flag: true })
+    let mbal = reduce_action(mut s, ActionInput { action: "import_monarch_balances_csv", value: "Date,Balance\n2026-12-15,500.00\n" })
+    assert mbal.requests.len() == 1
+    assert mbal.requests[0].path == "/api/v1/imports/monarch/balances"
+    assert mbal.requests[0].body.contains("Chase Sapphire Reserve")
+    assert mbal.requests[0].body.contains("\"negate\":true")
+    let _ = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "monarch_balances_import",
+        ok: true,
+        payload: "{\"rows_read\":1,\"rows_added\":1,\"rows_skipped\":0,\"accounts_created\":0,\"categories_created\":0}",
+    })
 
     // PayPal CSV upload emits POST /api/v1/imports/paypal
     let pp = reduce_action(mut s, ActionInput { action: "import_paypal_csv", value: "Date,Net\n12/15/2026,-9.99\n" })
