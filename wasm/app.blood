@@ -775,6 +775,11 @@ priv fn find_tx(list: Vec<TransactionView>, tx_id: i64) -> Option<TransactionVie
     .None
 }
 
+priv fn find_tx_in_state(s: AppState, tx_id: i64) -> Option<TransactionView> {
+    let found = find_tx(s.transactions.transactions, tx_id)
+    if found.is_some() { move found } else { find_tx(s.review_queue.transactions, tx_id) }
+}
+
 priv fn replace_tx_in_list(mut list: Vec<TransactionView>, updated: TransactionView) {
     for i in 0..list.len() {
         if list[i].id == updated.id {
@@ -813,9 +818,7 @@ pub fn split_remainder_cents(draft: EditorDraft) -> Option<i64> {
 }
 
 priv fn open_tx_editor(mut s: AppState, tx_id: i64) {
-    let found = find_tx(s.transactions.transactions, tx_id)
-    let tx_opt = if found.is_some() { move found } else { find_tx(s.review_queue.transactions, tx_id) }
-    let .Some(tx) = move tx_opt else { return }
+    let .Some(tx) = find_tx_in_state(s, tx_id) else { return }
     let drafts: Vec<SplitDraft> = []
     for sp in tx.splits {
         drafts.push(SplitDraft {
@@ -1254,6 +1257,9 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
             if a.kind == "put_splits" {
                 s.flash = if updated.splits.is_empty() { "Splits cleared" } else { "Splits saved" }
                 s.editor = .None
+            } else if s.route == "/" && !updated.needs_review && s.editor is .Some(orig) && orig.tx_id == updated.id {
+                s.flash = "Marked reviewed"
+                s.editor = .None
             } else {
                 s.flash = "Saved changes"
                 if s.editor is .Some(orig) {
@@ -1269,6 +1275,8 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
             }
             s.flash_error = false
             f.requests.push(HttpCommand { kind: "cashflow", method: "GET", path: "/api/v1/cashflow" })
+            let b_path = if s.budget_month.is_empty() { "/api/v1/budgets" } else { "/api/v1/budgets?month=${s.budget_month}" }
+            f.requests.push(HttpCommand { kind: "budgets", method: "GET", path: move b_path })
             f.requests.push(HttpCommand { kind: "ai_settings", method: "GET", path: "/api/v1/ai/settings" })
         }
     }
@@ -1876,6 +1884,17 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
         s.editor = .None
         f.push_url = "/transactions"
         queue_tx_fetch(s, mut f)
+    } else if a.action == "open_tx_in_transactions" {
+        let rev_only = if find_tx_in_state(s, a.tx_id) is .Some(t) { t.needs_review } else { false }
+        s.filter_review_only = rev_only
+        s.filter_account_id = 0
+        s.filter_category_id = 0
+        s.filter_search = ""
+        s.cat_picker_tx_id = 0
+        s.route = "/transactions"
+        f.push_url = "/transactions"
+        open_tx_editor(mut s, a.tx_id)
+        queue_tx_fetch(s, mut f)
     } else if a.action == "set_nw_range" {
         if a.value == "30d" || a.value == "90d" || a.value == "1y" || a.value == "all" {
             s.nw_range = a.value.clone()
@@ -1901,6 +1920,13 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
         }
     } else if a.action == "filter_by_merchant" {
         s.filter_search = a.value.clone()
+        if s.route != "/transactions" {
+            s.filter_review_only = false
+            s.filter_account_id = 0
+            s.filter_category_id = 0
+            s.route = "/transactions"
+            f.push_url = "/transactions"
+        }
         s.editor = .None
         queue_tx_fetch(s, mut f)
     } else if a.action == "toggle_show_unbudgeted" {
@@ -2060,26 +2086,23 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
             tx_id: a.tx_id,
         })
     } else if a.action == "create_rule_from_tx" {
-        for t in s.transactions.transactions {
-            if t.id == a.tx_id {
-                let match_str = if !t.raw_description.trim().is_empty() { t.raw_description.trim() } else { t.merchant_name.trim() }
-                let cat_opt: Option<i64> = if t.category_id > 0 { .Some(t.category_id) } else { .None }
-                f.requests.push(HttpCommand {
-                    kind: "rule_create",
-                    method: "POST",
-                    path: "/api/v1/rules",
-                    body: std.json.encode(RuleCreatePayload {
-                        priority: 50,
-                        enabled: true,
-                        match_merchant_contains: move match_str,
-                        match_account_id: .None,
-                        set_merchant_name: t.merchant_name.clone(),
-                        set_category_id: cat_opt,
-                        stop_on_match: true,
-                    }),
-                })
-                break
-            }
+        if find_tx_in_state(s, a.tx_id) is .Some(t) {
+            let match_str = if !t.raw_description.trim().is_empty() { t.raw_description.trim() } else { t.merchant_name.trim() }
+            let cat_opt: Option<i64> = if t.category_id > 0 { .Some(t.category_id) } else { .None }
+            f.requests.push(HttpCommand {
+                kind: "rule_create",
+                method: "POST",
+                path: "/api/v1/rules",
+                body: std.json.encode(RuleCreatePayload {
+                    priority: 50,
+                    enabled: true,
+                    match_merchant_contains: move match_str,
+                    match_account_id: .None,
+                    set_merchant_name: t.merchant_name.clone(),
+                    set_category_id: cat_opt,
+                    stop_on_match: true,
+                }),
+            })
         }
     } else if a.action == "cat_draft_name" {
         s.cat_draft.name = a.value.clone()

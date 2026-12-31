@@ -85,6 +85,7 @@ function applyFrame(frame) {
   }
   if (frame.push_url && frame.push_url !== location.pathname) {
     history.pushState({}, '', frame.push_url);
+    window.scrollTo(0, 0);
   }
   if (frame.html) {
     const tpl = document.createElement('template');
@@ -169,6 +170,14 @@ document.addEventListener('keydown', (e) => {
       send({ action: 'escape' });
     }
     return;
+  }
+  if ((e.key === 'Enter' || e.key === ' ') && e.target instanceof HTMLElement) {
+    const row = e.target.closest('[role="button"][data-action]');
+    if (row && e.target === row) {
+      e.preventDefault();
+      row.click();
+      return;
+    }
   }
   if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
     const tag = document.activeElement?.tagName;

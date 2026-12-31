@@ -577,4 +577,46 @@ test "monarch date groups emoji picker bulk edit detail sheet and category setti
     assert ok_done.poll_ms == 0
     assert ok_done.html.contains("Sync complete: 4 added, 2 updated")
     assert ok_done.requests.len() >= 6
+
+    // Dashboard review rows support quick-edit slide-over sheet, emoji picker, and Open in Transactions
+    let _ = reduce_action(mut s, ActionInput { action: "navigate", path: "/" })
+    let rev_loaded = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "review",
+        ok: true,
+        payload: "{\"total\":1,\"transactions\":[{\"id\":99,\"account_id\":7,\"account_name\":\"Primary Checking\",\"date\":\"2026-12-28\",\"amount_cents\":-3499,\"merchant_name\":\"Local Roasters\",\"raw_description\":\"LOCAL ROASTERS #1\",\"category_id\":0,\"category_name\":\"\",\"is_pending\":false,\"is_transfer\":false,\"is_hidden\":false,\"needs_review\":true,\"notes\":\"\",\"tags\":[],\"splits\":[]}]}",
+    })
+    assert rev_loaded.html.contains("data-action=\"open_editor\" data-tx=\"99\"")
+    assert rev_loaded.html.contains("data-action=\"open_cat_picker\" data-tx=\"99\"")
+
+    let dash_ed = reduce_action(mut s, ActionInput { action: "open_editor", tx_id: 99 })
+    assert dash_ed.html.contains("detail-sheet")
+    assert dash_ed.html.contains("Local Roasters")
+    assert dash_ed.html.contains("Open in Transactions")
+    assert dash_ed.html.contains("data-action=\"open_tx_in_transactions\" data-tx=\"99\"")
+
+    // Emoji quick-picker works right on the Dashboard for a review-only transaction
+    let dash_cp = reduce_action(mut s, ActionInput { action: "open_cat_picker", tx_id: 99 })
+    assert dash_cp.html.contains("cat-picker-sheet")
+    assert dash_cp.html.contains("Local Roasters")
+
+    // Open in Transactions navigates to /transactions with the transaction editor open
+    let jumped = reduce_action(mut s, ActionInput { action: "open_tx_in_transactions", tx_id: 99 })
+    assert jumped.push_url == "/transactions"
+    assert jumped.html.contains("detail-sheet-docked")
+    assert jumped.html.contains("Local Roasters")
+    assert jumped.requests.len() == 1
+    assert jumped.requests[0].path.contains("needs_review=true")
+
+    // Marking reviewed while quick-editing on Dashboard dismisses the sheet cleanly
+    let _ = reduce_action(mut s, ActionInput { action: "navigate", path: "/" })
+    let _ = reduce_action(mut s, ActionInput { action: "open_editor", tx_id: 99 })
+    let reviewed = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "patch_tx",
+        ok: true,
+        payload: "{\"id\":99,\"account_id\":7,\"account_name\":\"Primary Checking\",\"date\":\"2026-12-28\",\"amount_cents\":-3499,\"merchant_name\":\"Local Roasters\",\"raw_description\":\"LOCAL ROASTERS #1\",\"category_id\":1,\"category_name\":\"Dining\",\"is_pending\":false,\"is_transfer\":false,\"is_hidden\":false,\"needs_review\":false,\"notes\":\"\",\"tags\":[],\"splits\":[]}",
+    })
+    assert !reviewed.html.contains("detail-sheet")
+    assert reviewed.html.contains("Marked reviewed")
 }

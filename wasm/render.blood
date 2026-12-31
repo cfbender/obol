@@ -279,9 +279,17 @@ priv fn render_overview(s: AppState) -> str {
             let amt_cls = if t.amount_cents > 0 { "review-amt num pos" } else { "review-amt num" }
             let cat_lbl = if t.category_name.is_empty() { "Uncategorized" } else { t.category_name.clone() }
             let ico = tx_icon_for(t, s.categories.categories)
-            out.push("<div class=\"review-row\" data-key=\"rev-${t.id}\">")
+            let editing = s.editor is .Some(ed) && ed.tx_id == t.id
+            let row_cls = if editing { "review-row is-editing" } else { "review-row" }
+            out.push("<div class=\"$row_cls\" data-key=\"rev-${t.id}\" data-action=\"open_editor\" data-tx=\"${t.id}\" role=\"button\" tabindex=\"0\">")
             out.push("<div class=\"review-date num\">${escape_html(format_short_date(t.date))}</div>")
-            out.push("<div class=\"review-merchant\"><span class=\"cat-ico\" aria-hidden=\"true\">${escape_html(ico)}</span> ${escape_html(t.merchant_name)}</div>")
+            out.push("<div class=\"review-merchant\">")
+            if !t.splits.is_empty() {
+                out.push("<span class=\"tx-emoji-btn tx-emoji-split review-emoji-btn\" title=\"Split (${t.splits.len()} categories)\" aria-label=\"Split transaction\">✂️</span>")
+            } else {
+                out.push("<button type=\"button\" class=\"tx-emoji-btn review-emoji-btn\" data-action=\"open_cat_picker\" data-tx=\"${t.id}\" title=\"Change category (${escape_html(cat_lbl)})\" aria-label=\"Change category (${escape_html(cat_lbl)})\">${escape_html(ico)}</button>")
+            }
+            out.push("<span>${escape_html(t.merchant_name)}</span></div>")
             out.push("<div class=\"review-meta\"><span>${escape_html(t.account_name)}</span><span>${escape_html(cat_lbl)}</span></div>")
             out.push("<div class=\"$amt_cls\">${escape_html(format_usd(t.amount_cents))}</div>")
             out.push("<button type=\"button\" class=\"btn-approve\" data-action=\"toggle_tx_review\" data-tx=\"${t.id}\" data-flag=\"false\">Mark reviewed</button>")
@@ -290,6 +298,12 @@ priv fn render_overview(s: AppState) -> str {
         out.push("</div>")
     }
     out.push("</section>")
+    if s.editor is .Some(ed) {
+        out.push(render_overlay_detail_sheet(s, ed))
+    }
+    if s.cat_picker_tx_id != 0 {
+        out.push(render_cat_picker_sheet(s))
+    }
     out
 }
 
@@ -589,8 +603,13 @@ priv fn compute_month_pace_pct(budget_month: str, as_of: str) -> i64 {
     if pct > 98 { 98 } else if pct < 3 { 3 } else { pct }
 }
 
+priv fn find_tx_any(s: AppState, tx_id: i64) -> Option<TransactionView> {
+    let found = find_tx_by_id(s.transactions.transactions, tx_id)
+    if found.is_some() { move found } else { find_tx_by_id(s.review_queue.transactions, tx_id) }
+}
+
 priv fn render_detail_body(s: AppState, ed: EditorDraft) -> str {
-    let tx_opt = find_tx_by_id(s.transactions.transactions, ed.tx_id)
+    let tx_opt = find_tx_any(s, ed.tx_id)
     let out = "<div class=\"sheet-grab\" aria-hidden=\"true\"></div>"
     out.push("<div class=\"sheet-head\">")
     if tx_opt is .Some(t) {
@@ -630,6 +649,9 @@ priv fn render_detail_body(s: AppState, ed: EditorDraft) -> str {
         let rev_cls = if t.needs_review { "btn-approve" } else { "btn-subtle active" }
         out.push("<div class=\"sheet-quick-actions\">")
         out.push("<button type=\"button\" class=\"$rev_cls\" data-action=\"toggle_tx_review\" data-tx=\"${t.id}\" data-flag=\"$next_rev\">&#10003; $rev_lbl</button>")
+        if s.route != "/transactions" {
+            out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"open_tx_in_transactions\" data-tx=\"${t.id}\">Open in Transactions</button>")
+        }
         out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"create_rule_from_tx\" data-tx=\"${t.id}\">Create rule</button>")
         out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"filter_by_merchant\" data-value=\"${escape_html(t.merchant_name)}\">View all</button>")
         out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"toggle_tx_hidden\" data-tx=\"${t.id}\" data-flag=\"true\">Hide</button>")
@@ -686,6 +708,14 @@ priv fn render_detail_body(s: AppState, ed: EditorDraft) -> str {
 priv fn render_detail_sheet(s: AppState, ed: EditorDraft) -> str {
     let out = "<div class=\"sheet-backdrop sheet-backdrop-mobile\" data-action=\"close_editor\" aria-hidden=\"true\"></div>"
     out.push("<aside class=\"detail-sheet detail-sheet-docked\" role=\"dialog\" aria-label=\"Transaction details\" data-key=\"ed-${ed.tx_id}\">")
+    out.push(render_detail_body(s, ed))
+    out.push("</aside>")
+    out
+}
+
+priv fn render_overlay_detail_sheet(s: AppState, ed: EditorDraft) -> str {
+    let out = "<div class=\"sheet-backdrop\" data-action=\"close_editor\" aria-hidden=\"true\"></div>"
+    out.push("<aside class=\"detail-sheet\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Transaction details\" data-key=\"ed-${ed.tx_id}\">")
     out.push(render_detail_body(s, ed))
     out.push("</aside>")
     out
@@ -811,7 +841,7 @@ priv fn render_cat_picker_sheet(s: AppState) -> str {
         "Categorize ${s.selected_tx_ids.len()} selected"
     } else {
         let lbl = "Choose category"
-        if find_tx_by_id(s.transactions.transactions, s.cat_picker_tx_id) is .Some(t) {
+        if find_tx_any(s, s.cat_picker_tx_id) is .Some(t) {
             cur_cat_id = t.category_id
             lbl = t.merchant_name.clone()
         }
