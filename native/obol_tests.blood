@@ -1369,4 +1369,271 @@ test "simplefin redirect validation header lookup retry-after and error body scr
     assert scrub_simplefin_error_body(std.bytes.of_str("<html><body>502 Bad Gateway</body></html>")) == ""
 }
 
+test "account merge deduplicates monarch and simplefin authorized_date offsets and preserves sync links" {
+    provide { std.sys.Host } {
+        let now_s: i64 = 1798687000
+        let db_path = "/tmp/obol_merge_test.db"
+        let _ = try std.sys.Fs.remove(db_path)
+        let _ = try std.sys.Fs.remove("$db_path-wal")
+        let _ = try std.sys.Fs.remove("$db_path-shm")
+        defer {
+            let _ = try std.sys.Fs.remove(db_path)
+            let _ = try std.sys.Fs.remove("$db_path-wal")
+            let _ = try std.sys.Fs.remove("$db_path-shm")
+        }
+
+        let monarch_acct_id: i64 = 0
+        let sf_acct_id: i64 = 0
+        let groceries_id: i64 = 0
+        {
+            let db = open_db(db_path, now_s)?
+            defer db.close()
+            let _ = db.exec("INSERT INTO categories (group_name, name, kind, sort_order) VALUES ('Food', 'Groceries', 'expense', 1)")?
+            groceries_id = db.last_insert_rowid()
+            let _ = db.exec("INSERT INTO categories (group_name, name, kind, sort_order) VALUES ('Food', 'Coffee', 'expense', 2)")?
+            let coffee_id = db.last_insert_rowid()
+
+            // Monarch CSV account with generic name and historical + overlapping transactions
+            let _ = db.exec_params(
+                "INSERT INTO accounts (external_id, name, display_name, type, currency, current_balance_cents, created_at) VALUES ('monarch:credit card (...6225)', 'CREDIT CARD (...6225)', 'CREDIT CARD (...6225)', 'credit', 'USD', -50000, ?)",
+                [bsqlite.OwnedVal.Int(now_s)],
+            )?
+            monarch_acct_id = db.last_insert_rowid()
+            let _ = db.exec_params(
+                "INSERT INTO balance_snapshots (account_id, date, balance_cents, source) VALUES (?, '2026-12-15', -45000, 'monarch_import'), (?, '2026-12-20', -50000, 'monarch_import')",
+                [bsqlite.OwnedVal.Int(monarch_acct_id), bsqlite.OwnedVal.Int(monarch_acct_id)],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO transactions (account_id, external_id, date, posted_date, amount_cents, merchant_name, raw_description, category_id, category_locked, notes, is_pending, needs_review, import_source, created_at, updated_at) VALUES (?, 'monarch:old1', '2025-05-01', '2025-05-01', -4500, 'Old Store', 'OLD STORE', ?, 1, '', 0, 0, 'monarch_csv', ?, ?)",
+                [bsqlite.OwnedVal.Int(monarch_acct_id), bsqlite.OwnedVal.Int(groceries_id), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(now_s)],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO transactions (account_id, external_id, date, posted_date, amount_cents, merchant_name, raw_description, category_id, category_locked, notes, is_pending, needs_review, import_source, created_at, updated_at) VALUES (?, 'monarch:ov1', '2026-12-15', '2026-12-15', -2850, 'Trader Joes', 'TRADER JOES #123', ?, 0, 'weekly groceries', 0, 0, 'monarch_csv', ?, ?)",
+                [bsqlite.OwnedVal.Int(monarch_acct_id), bsqlite.OwnedVal.Int(groceries_id), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(now_s)],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO transactions (account_id, external_id, date, posted_date, amount_cents, merchant_name, raw_description, category_id, category_locked, notes, is_pending, needs_review, import_source, created_at, updated_at) VALUES (?, 'monarch:ov2', '2026-12-18', '2026-12-18', -1200, 'Blue Bottle', 'BLUE BOTTLE', ?, 0, '', 0, 0, 'monarch_csv', ?, ?)",
+                [bsqlite.OwnedVal.Int(monarch_acct_id), bsqlite.OwnedVal.Int(coffee_id), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(now_s)],
+            )?
+
+            // SimpleFIN account created separately under Chase with posted_date +1/+2d after authorized_date
+            let _ = db.exec_params(
+                "INSERT INTO institutions (provider, external_id, name, domain, status, last_synced_at, created_at) VALUES ('simplefin', 'www.chase.com', 'Chase Bank', 'www.chase.com', 'healthy', ?, ?)",
+                [bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(now_s)],
+            )?
+            let inst_id = db.last_insert_rowid()
+            let _ = db.exec_params(
+                "INSERT INTO accounts (institution_id, external_id, name, display_name, type, currency, current_balance_cents, balance_updated_at, created_at) VALUES (?, 'ACT-0328', 'Chase Sapphire Preferred (0328)', 'Chase Sapphire Preferred (0328)', 'credit', 'USD', -62000, ?, ?)",
+                [bsqlite.OwnedVal.Int(inst_id), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(now_s)],
+            )?
+            sf_acct_id = db.last_insert_rowid()
+            let _ = db.exec_params(
+                "INSERT INTO balance_snapshots (account_id, date, balance_cents, source) VALUES (?, '2026-12-29', -62000, 'sync')",
+                [bsqlite.OwnedVal.Int(sf_acct_id)],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO transactions (account_id, external_id, date, posted_date, authorized_date, amount_cents, merchant_name, raw_description, is_pending, needs_review, import_source, created_at, updated_at) VALUES (?, 'TRN-sf-1', '2026-12-17', '2026-12-17', '2026-12-15', -2850, 'TRADER JOES #123', 'TRADER JOES #123', 0, 1, 'simplefin', ?, ?)",
+                [bsqlite.OwnedVal.Int(sf_acct_id), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(now_s)],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO transactions (account_id, external_id, date, posted_date, authorized_date, amount_cents, merchant_name, raw_description, is_pending, needs_review, import_source, created_at, updated_at) VALUES (?, 'TRN-sf-2', '2026-12-19', '2026-12-19', '2026-12-18', -1200, 'BLUE BOTTLE COFFEE', 'BLUE BOTTLE COFFEE', 0, 1, 'simplefin', ?, ?)",
+                [bsqlite.OwnedVal.Int(sf_acct_id), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(now_s)],
+            )?
+            let _ = db.exec_params(
+                "INSERT INTO transactions (account_id, external_id, date, posted_date, authorized_date, amount_cents, merchant_name, raw_description, is_pending, needs_review, import_source, created_at, updated_at) VALUES (?, 'TRN-sf-3', '2026-12-28', '2026-12-28', '2026-12-27', -1999, 'NEW CHARGE', 'NEW CHARGE', 0, 1, 'simplefin', ?, ?)",
+                [bsqlite.OwnedVal.Int(sf_acct_id), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(now_s)],
+            )?
+        }
+
+        provide { OpenSSL } {
+        provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: "" }) } {
+            let hdrs = "X-Obol-Client: web\r\nContent-Type: application/json\r\n"
+            let resp = http.call(
+                .Post,
+                "/api/v1/accounts/merge",
+                hdrs,
+                std.json.encode(AccountMergeRequest {
+                    source_account_id: monarch_acct_id,
+                    target_account_id: sf_acct_id,
+                }),
+            )
+            assert resp.status == 200
+            let rep = std.json.decode<AccountMergeReport>(std.text.from_utf8_slice(resp.body.as_bytes())?)?
+            assert rep.kept_account_id == sf_acct_id
+            assert rep.removed_account_id == monarch_acct_id
+            assert rep.transactions_moved == 1
+            assert rep.transactions_deduped == 2
+            assert rep.snapshots_moved == 2
+
+            // Reject self-merge
+            let bad = http.call(
+                .Post,
+                "/api/v1/accounts/merge",
+                hdrs,
+                std.json.encode(AccountMergeRequest {
+                    source_account_id: sf_acct_id,
+                    target_account_id: sf_acct_id,
+                }),
+            )
+            assert bad.status == 400
+        }
+        }
+
+        // Verify merged DB state and that a subsequent SimpleFIN sync adds 0 duplicates
+        {
+            let db = open_db(db_path, now_s + 60)?
+            defer db.close()
+            let cnt = db.query("SELECT COUNT(*) FROM accounts")?
+            assert cell_i64(cnt, 0, 0)? == 1
+            let tx_cnt = db.query_params("SELECT COUNT(*) FROM transactions WHERE account_id = ?", [bsqlite.OwnedVal.Int(sf_acct_id)])?
+            assert cell_i64(tx_cnt, 0, 0)? == 4
+            let ov1 = db.query_params(
+                "SELECT external_id, COALESCE(category_id, 0), notes, needs_review, merchant_name FROM transactions WHERE account_id = ? AND amount_cents = -2850",
+                [bsqlite.OwnedVal.Int(sf_acct_id)],
+            )?
+            assert ov1.len() == 1
+            assert cell_str(ov1, 0, 0)? == "TRN-sf-1"
+            assert cell_i64(ov1, 0, 1)? == groceries_id
+            assert cell_str(ov1, 0, 2)? == "weekly groceries"
+            assert cell_i64(ov1, 0, 3)? == 0
+            assert cell_str(ov1, 0, 4)? == "Trader Joes"
+
+            // Follow-up sync with same SimpleFIN transactions adds 0 new rows
+            let sync_rep = reconcile_batch(
+                mut db,
+                SyncBatch {
+                    provider: "simplefin",
+                    accounts: [SyncAccount {
+                        institution_external_id: "www.chase.com",
+                        institution_name: "Chase Bank",
+                        institution_domain: "www.chase.com",
+                        external_id: "ACT-0328",
+                        name: "Chase Sapphire Preferred (0328)",
+                        account_type: "credit",
+                        currency: "USD",
+                        balance_cents: .Some(-62000),
+                        balance_date: "2026-12-30",
+                        transactions: [
+                            SyncTransaction {
+                                external_id: "TRN-sf-1",
+                                date: "2026-12-17",
+                                posted_date: "2026-12-17",
+                                authorized_date: "2026-12-15",
+                                amount_cents: -2850,
+                                merchant_name: "TRADER JOES #123",
+                                raw_description: "TRADER JOES #123",
+                            },
+                            SyncTransaction {
+                                external_id: "TRN-sf-2",
+                                date: "2026-12-19",
+                                posted_date: "2026-12-19",
+                                authorized_date: "2026-12-18",
+                                amount_cents: -1200,
+                                merchant_name: "BLUE BOTTLE COFFEE",
+                                raw_description: "BLUE BOTTLE COFFEE",
+                            },
+                        ],
+                    }],
+                },
+                now_s + 60,
+            )?
+            assert sync_rep.tx_added == 0
+            assert sync_rep.tx_updated == 2
+
+            // Reverse-direction merge (SimpleFIN source into Monarch target) transfers live sync link
+            let _ = db.exec_params(
+                "INSERT INTO accounts (external_id, name, display_name, type, currency, current_balance_cents, created_at) VALUES ('monarch:my sapphire', 'CREDIT CARD (...9999)', 'My Sapphire', 'credit', 'USD', -10000, ?)",
+                [bsqlite.OwnedVal.Int(now_s)],
+            )?
+            let mon2_id = db.last_insert_rowid()
+            let rev = merge_accounts(mut db, sf_acct_id, mon2_id, now_s + 120)?
+            assert rev.kept_account_id == mon2_id
+            let kept = db.query_params("SELECT external_id, display_name, current_balance_cents FROM accounts WHERE id = ?", [bsqlite.OwnedVal.Int(mon2_id)])?
+            assert cell_str(kept, 0, 0)? == "ACT-0328"
+            assert cell_str(kept, 0, 1)? == "My Sapphire"
+            assert cell_i64(kept, 0, 2)? == -62000
+        }
+    }
+}
+
+test "reconcile auto-adopts monarch account by transaction overlap and authorized_date" {
+    provide { std.sys.Host } {
+        let now_s: i64 = 1798687000
+        let db = open_memory_db(now_s)?
+        defer db.close()
+
+        let _ = db.exec("INSERT INTO categories (group_name, name, kind, sort_order) VALUES ('Shopping', 'Amazon', 'expense', 1)")?
+        let amz_cat = db.last_insert_rowid()
+        let _ = db.exec_params(
+            "INSERT INTO accounts (external_id, name, display_name, type, currency, current_balance_cents, created_at) VALUES ('monarch:credit card (...3061)', 'CREDIT CARD (...3061)', 'Amazon Card', 'credit', 'USD', -15000, ?)",
+            [bsqlite.OwnedVal.Int(now_s)],
+        )?
+        let mon_id = db.last_insert_rowid()
+        let _ = db.exec_params(
+            "INSERT INTO transactions (account_id, external_id, date, posted_date, amount_cents, merchant_name, raw_description, category_id, needs_review, import_source, created_at, updated_at) VALUES (?, 'monarch:a1', '2026-12-10', '2026-12-10', -1500, 'Amazon', 'AMAZON', ?, 0, 'monarch_csv', ?, ?)",
+            [bsqlite.OwnedVal.Int(mon_id), bsqlite.OwnedVal.Int(amz_cat), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(now_s)],
+        )?
+        let _ = db.exec_params(
+            "INSERT INTO transactions (account_id, external_id, date, posted_date, amount_cents, merchant_name, raw_description, category_id, needs_review, import_source, created_at, updated_at) VALUES (?, 'monarch:a2', '2026-12-14', '2026-12-14', -4200, 'Whole Foods', 'WHOLE FOODS', ?, 0, 'monarch_csv', ?, ?)",
+            [bsqlite.OwnedVal.Int(mon_id), bsqlite.OwnedVal.Int(amz_cat), bsqlite.OwnedVal.Int(now_s), bsqlite.OwnedVal.Int(now_s)],
+        )?
+
+        let rep = reconcile_batch(
+            mut db,
+            SyncBatch {
+                provider: "simplefin",
+                accounts: [SyncAccount {
+                    institution_external_id: "www.chase.com",
+                    institution_name: "Chase Bank",
+                    institution_domain: "www.chase.com",
+                    external_id: "ACT-3061",
+                    name: "Amazon Prime Rewards Visa Signature (3061)",
+                    account_type: "credit",
+                    currency: "USD",
+                    balance_cents: .Some(-22000),
+                    balance_date: "2026-12-29",
+                    transactions: [
+                        SyncTransaction {
+                            external_id: "TRN-a1",
+                            date: "2026-12-12",
+                            posted_date: "2026-12-12",
+                            authorized_date: "2026-12-10",
+                            amount_cents: -1500,
+                            merchant_name: "AMZN MKTP",
+                            raw_description: "AMZN MKTP",
+                        },
+                        SyncTransaction {
+                            external_id: "TRN-a2",
+                            date: "2026-12-15",
+                            posted_date: "2026-12-15",
+                            authorized_date: "2026-12-14",
+                            amount_cents: -4200,
+                            merchant_name: "WHOLEFDS",
+                            raw_description: "WHOLEFDS",
+                        },
+                        SyncTransaction {
+                            external_id: "TRN-a3",
+                            date: "2026-12-28",
+                            posted_date: "2026-12-28",
+                            authorized_date: "2026-12-27",
+                            amount_cents: -7000,
+                            merchant_name: "NEW ORDER",
+                            raw_description: "NEW ORDER",
+                        },
+                    ],
+                }],
+            },
+            now_s + 60,
+        )?
+        assert rep.tx_updated == 2
+        assert rep.tx_added == 1
+        let acct_cnt = db.query("SELECT COUNT(*) FROM accounts")?
+        assert cell_i64(acct_cnt, 0, 0)? == 1
+        let kept = db.query_params("SELECT external_id, display_name FROM accounts WHERE id = ?", [bsqlite.OwnedVal.Int(mon_id)])?
+        assert cell_str(kept, 0, 0)? == "ACT-3061"
+        assert cell_str(kept, 0, 1)? == "Amazon Card"
+    }
+}
+
+
 

@@ -496,6 +496,21 @@ pub struct PatchAccountPayload {
     pub is_closed: bool = false,
 }
 
+@derive(Copy, std.Json)
+pub struct AccountMergePayload {
+    pub source_account_id: i64 = 0,
+    pub target_account_id: i64 = 0,
+}
+
+@derive(Copy, std.Json)
+pub struct AccountMergeReportView {
+    pub kept_account_id: i64 = 0,
+    pub removed_account_id: i64 = 0,
+    pub transactions_moved: i64 = 0,
+    pub transactions_deduped: i64 = 0,
+    pub snapshots_moved: i64 = 0,
+}
+
 @derive(std.Json)
 pub struct SimpleFinConnectPayload {
     pub setup_token: str = "",
@@ -539,6 +554,9 @@ pub struct AccountEditDraft {
     pub is_hidden: bool = false,
     pub is_closed: bool = false,
     pub saving: bool = false,
+    pub merge_target_id: i64 = 0,
+    pub merge_confirm: bool = false,
+    pub merging: bool = false,
     pub error: str = "",
 }
 
@@ -862,6 +880,13 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
                 ae.error = msg.clone()
                 s.acct_editor = .Some(move ae)
             }
+            if a.kind == "merge_account" && s.acct_editor is .Some(orig) {
+                let ae = orig.clone()
+                ae.merging = false
+                ae.merge_confirm = false
+                ae.error = msg.clone()
+                s.acct_editor = .Some(move ae)
+            }
             if a.kind == "patch_institution" && s.inst_editor is .Some(orig) {
                 let ie = orig.clone()
                 ie.saving = false
@@ -1050,6 +1075,18 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
         f.requests.push(HttpCommand { kind: "net_worth", method: "GET", path: "/api/v1/net-worth" })
         f.requests.push(HttpCommand { kind: "review", method: "GET", path: "/api/v1/transactions?needs_review=true&limit=25" })
         queue_tx_fetch(s, mut f)
+    } else if a.kind == "merge_account" {
+        s.acct_editor = .None
+        if (try std.json.decode<AccountMergeReportView>(a.payload)).ok() is .Some(rep) {
+            if s.filter_account_id == rep.removed_account_id {
+                s.filter_account_id = rep.kept_account_id
+            }
+            s.flash = "Merged accounts: ${rep.transactions_moved} moved, ${rep.transactions_deduped} duplicates combined, ${rep.snapshots_moved} snapshots merged"
+        } else {
+            s.flash = "Accounts merged"
+        }
+        s.flash_error = false
+        queue_initial_fetches(s, mut f)
     } else if a.kind == "patch_institution" {
         s.inst_editor = .None
         s.flash = "Institution updated"
@@ -1533,7 +1570,7 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
         }
     } else if a.action == "save_acct_edit" {
         if s.acct_editor is .Some(orig) {
-            if !orig.saving {
+            if !orig.saving && !orig.merging {
                 let ae = orig.clone()
                 ae.saving = true
                 ae.error = ""
@@ -1550,6 +1587,48 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
                     kind: "patch_account",
                     method: "PATCH",
                     path: "/api/v1/accounts/$aid",
+                    body: move body,
+                })
+            }
+        }
+    } else if a.action == "acct_merge_target" {
+        if s.acct_editor is .Some(orig) {
+            let ae = orig.clone()
+            ae.merge_target_id = (try std.num.parse_i64(a.value.trim())).ok() ?? 0
+            ae.merge_confirm = false
+            ae.error = ""
+            s.acct_editor = .Some(move ae)
+        }
+    } else if a.action == "acct_merge_arm" {
+        if s.acct_editor is .Some(orig) {
+            if orig.merge_target_id > 0 && orig.merge_target_id != orig.account_id && !orig.merging {
+                let ae = orig.clone()
+                ae.merge_confirm = true
+                ae.error = ""
+                s.acct_editor = .Some(move ae)
+            }
+        }
+    } else if a.action == "acct_merge_cancel" {
+        if s.acct_editor is .Some(orig) {
+            let ae = orig.clone()
+            ae.merge_confirm = false
+            s.acct_editor = .Some(move ae)
+        }
+    } else if a.action == "acct_merge_confirm" {
+        if s.acct_editor is .Some(orig) {
+            if !orig.merging && orig.merge_target_id > 0 && orig.merge_target_id != orig.account_id {
+                let ae = orig.clone()
+                ae.merging = true
+                ae.error = ""
+                let body = std.json.encode(AccountMergePayload {
+                    source_account_id: ae.account_id,
+                    target_account_id: ae.merge_target_id,
+                })
+                s.acct_editor = .Some(move ae)
+                f.requests.push(HttpCommand {
+                    kind: "merge_account",
+                    method: "POST",
+                    path: "/api/v1/accounts/merge",
                     body: move body,
                 })
             }

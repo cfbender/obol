@@ -342,7 +342,7 @@ priv fn render_account_group(accounts: Vec<AccountSummary>, title: str) -> str {
     out
 }
 
-priv fn render_account_editor_sheet(ed: AccountEditDraft) -> str {
+priv fn render_account_editor_sheet(ed: AccountEditDraft, accounts: Vec<AccountSummary>) -> str {
     let out = "<div class=\"sheet-backdrop sheet-backdrop-top\" data-action=\"close_acct_edit\" aria-hidden=\"true\"></div>"
     out.push("<aside class=\"cat-picker-sheet add-tx-sheet\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Edit account\">")
     out.push("<div class=\"sheet-grab\" aria-hidden=\"true\"></div>")
@@ -372,9 +372,44 @@ priv fn render_account_editor_sheet(ed: AccountEditDraft) -> str {
     out.push("<label class=\"rollover-toggle\"><input type=\"checkbox\" data-change=\"acct_edit_hidden\"$hid_chk/><span>Hidden</span></label>")
     out.push("<label class=\"rollover-toggle\"><input type=\"checkbox\" data-change=\"acct_edit_closed\"$cls_chk/><span>Closed</span></label>")
     out.push("</div>")
-    let dis = if ed.saving { " disabled" } else { "" }
+    let dis = if ed.saving || ed.merging { " disabled" } else { "" }
     let lbl = if ed.saving { "Saving..." } else { "Save account" }
     out.push("<div class=\"field-actions\"><button type=\"button\" class=\"btn-primary\" data-action=\"save_acct_edit\"$dis>$lbl</button><button type=\"button\" class=\"btn-subtle\" data-action=\"close_acct_edit\">Cancel</button></div>")
+
+    if accounts.len() > 1 {
+        let target_label = ""
+        out.push("<div class=\"acct-merge-box\">")
+        out.push("<div class=\"acct-merge-title\">Merge into another account</div>")
+        out.push("<div class=\"state-msg\">Move this account's history and balance snapshots into another account and deduplicate overlapping Monarch and bank-synced transactions. Live bank connections are kept automatically.</div>")
+        out.push("<label class=\"field\"><span>Target account</span><select class=\"filter-select sheet-select\" data-change=\"acct_merge_target\">")
+        out.push("<option value=\"0\">Choose target account...</option>")
+        for a in accounts {
+            if a.id == ed.account_id { continue }
+            let sel = if ed.merge_target_id == a.id { " selected" } else { "" }
+            let inst_part = if a.institution_name.is_empty() { "" } else { " · ${a.institution_name}" }
+            let opt_lbl = "${a.display_name}$inst_part (${a.transaction_count})"
+            if ed.merge_target_id == a.id {
+                target_label = a.display_name.clone()
+            }
+            out.push("<option value=\"${a.id}\"$sel>${escape_html(opt_lbl)}</option>")
+        }
+        out.push("</select></label>")
+        if ed.merge_confirm && ed.merge_target_id > 0 {
+            let src_lbl = if !ed.display_name.trim().is_empty() { ed.display_name.trim() } else { ed.original_name.clone() }
+            let tgt_lbl = if !target_label.is_empty() { target_label } else { "selected account" }
+            let mdis = if ed.merging { " disabled" } else { "" }
+            let mlbl = if ed.merging { "Merging..." } else { "Confirm merge" }
+            out.push("<div class=\"acct-merge-confirm\">")
+            out.push("<div class=\"state-msg\">Merge <strong>${escape_html(src_lbl)}</strong> into <strong>${escape_html(tgt_lbl)}</strong> and remove the duplicate account?</div>")
+            out.push("<div class=\"field-actions\"><button type=\"button\" class=\"btn-primary\" data-action=\"acct_merge_confirm\"$mdis>$mlbl</button><button type=\"button\" class=\"btn-subtle\" data-action=\"acct_merge_cancel\"$mdis>Cancel</button></div>")
+            out.push("</div>")
+        } else {
+            let arm_dis = if ed.merge_target_id == 0 || ed.merging || ed.saving { " disabled" } else { "" }
+            out.push("<div class=\"field-actions\"><button type=\"button\" class=\"btn-subtle\" data-action=\"acct_merge_arm\"$arm_dis>Merge accounts</button></div>")
+        }
+        out.push("</div>")
+    }
+
     out.push("</div></div></aside>")
     out
 }
@@ -414,7 +449,7 @@ priv fn render_accounts(s: AppState) -> str {
     out.push("</div>")
     out.push(render_holdings_section(s))
     if s.acct_editor is .Some(ed) {
-        out.push(render_account_editor_sheet(ed))
+        out.push(render_account_editor_sheet(ed, s.accounts.accounts))
     }
     out
 }

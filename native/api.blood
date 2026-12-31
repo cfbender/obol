@@ -297,6 +297,7 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
         b.add(.Post, "/api/v1/sync/simplefin/connect", 47)?
         b.add(.Delete, "/api/v1/sync/simplefin", 48)?
         b.add(.Patch, "/api/v1/institutions/{id}", 49)?
+        b.add(.Post, "/api/v1/accounts/merge", 50)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -789,6 +790,18 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
             let updated = try patch_institution(mut db, inst_id, patch)
             return match move updated {
                 .Ok(inst) => http.Response.json(200, inst)
+                .Err(err) => write_error_response(move err)
+            }
+        }
+        if route_id == 50u32 {
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<AccountMergeRequest>(raw_body)
+            let .Ok(inp) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid account merge payload" })
+            }
+            let merged = try merge_accounts(mut db, inp.source_account_id, inp.target_account_id, now_s)
+            return match move merged {
+                .Ok(rep) => http.Response.json(200, rep)
                 .Err(err) => write_error_response(move err)
             }
         }

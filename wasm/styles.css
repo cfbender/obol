@@ -1176,6 +1176,31 @@ code {
   padding: 4px 0;
 }
 
+.acct-merge-box {
+  margin-top: 8px;
+  padding-top: 14px;
+  border-top: 1px solid var(--rule);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.acct-merge-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+}
+
+.acct-merge-confirm {
+  padding: 10px 12px;
+  border: 1px solid var(--rule-strong);
+  border-radius: var(--radius-sm);
+  background: var(--paper-2);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
 .acct-name {
   font-weight: 600;
   color: var(--ink);
@@ -2444,6 +2469,8 @@ code {
 .sheet-select {
   max-width: none;
   width: 100%;
+  padding-right: 28px;
+  text-overflow: ellipsis;
 }
 
 .sheet-fields {
@@ -2868,8 +2895,8 @@ code {
 }
 
 .add-tx-sheet {
-  width: min(460px, calc(100vw - 32px));
-  max-height: 86vh;
+  width: min(480px, calc(100vw - 32px));
+  max-height: 90vh;
 }
 
 .add-tx-sheet .sheet-fields {

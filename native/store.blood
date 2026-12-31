@@ -34,6 +34,21 @@ pub struct AccountPatch {
     pub is_closed: Option<bool> = .None,
 }
 
+@derive(Copy, std.Json)
+pub struct AccountMergeRequest {
+    pub source_account_id: i64 = 0,
+    pub target_account_id: i64 = 0,
+}
+
+@derive(Copy, std.Json)
+pub struct AccountMergeReport {
+    pub kept_account_id: i64,
+    pub removed_account_id: i64,
+    pub transactions_moved: i64,
+    pub transactions_deduped: i64,
+    pub snapshots_moved: i64,
+}
+
 @derive(std.Json)
 pub struct CategorySummary {
     pub id: i64,
@@ -380,6 +395,486 @@ pub fn patch_account(
         .Some(a) => move a
         .None => fail StoreWriteError.NotFound
     }
+}
+
+priv struct MergeTxRow {
+    id: i64,
+    external_id: str,
+    date: str,
+    posted_date: str,
+    authorized_date: str,
+    amount_cents: i64,
+    merchant_name: str,
+    raw_description: str,
+    category_id: i64,
+    category_locked: bool,
+    notes: str,
+    is_pending: bool,
+    is_hidden: bool,
+    needs_review: bool,
+    transfer_pair_id: i64,
+    import_source: str,
+}
+
+priv fn is_live_external_id(ext_id: str) -> bool {
+    let clean = ext_id.trim()
+    !clean.is_empty() && !clean.starts_with("monarch:")
+}
+
+priv fn load_merge_txs(mut db: bsqlite.Database, acct_id: i64) -> Vec<MergeTxRow>
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let rows = db.query_params(
+        r#"
+        SELECT
+            id,
+            COALESCE(external_id, ''),
+            date,
+            COALESCE(posted_date, ''),
+            COALESCE(authorized_date, ''),
+            amount_cents,
+            merchant_name,
+            raw_description,
+            COALESCE(category_id, 0),
+            category_locked,
+            COALESCE(notes, ''),
+            is_pending,
+            is_hidden,
+            needs_review,
+            COALESCE(transfer_pair_id, 0),
+            import_source
+        FROM transactions
+        WHERE account_id = ?
+        ORDER BY date ASC, id ASC
+        "#,
+        [bsqlite.OwnedVal.Int(acct_id)],
+    )?
+    let out: Vec<MergeTxRow> = []
+    for i in 0..rows.len() {
+        out.push(MergeTxRow {
+            id: cell_i64(rows, i, 0)?,
+            external_id: cell_str(rows, i, 1)?,
+            date: cell_str(rows, i, 2)?,
+            posted_date: cell_str(rows, i, 3)?,
+            authorized_date: cell_str(rows, i, 4)?,
+            amount_cents: cell_i64(rows, i, 5)?,
+            merchant_name: cell_str(rows, i, 6)?,
+            raw_description: cell_str(rows, i, 7)?,
+            category_id: cell_i64(rows, i, 8)?,
+            category_locked: cell_i64(rows, i, 9)? != 0,
+            notes: cell_str(rows, i, 10)?,
+            is_pending: cell_i64(rows, i, 11)? != 0,
+            is_hidden: cell_i64(rows, i, 12)? != 0,
+            needs_review: cell_i64(rows, i, 13)? != 0,
+            transfer_pair_id: cell_i64(rows, i, 14)?,
+            import_source: cell_str(rows, i, 15)?,
+        })
+    }
+    move out
+}
+
+priv fn merge_dates_match_exact(a: MergeTxRow, b: MergeTxRow) -> bool {
+    if a.date == b.date { return true }
+    if !a.authorized_date.is_empty() && a.authorized_date == b.date { return true }
+    if !b.authorized_date.is_empty() && b.authorized_date == a.date { return true }
+    if !a.authorized_date.is_empty() && !b.authorized_date.is_empty() && a.authorized_date == b.authorized_date {
+        return true
+    }
+    false
+}
+
+priv fn merge_eff_days(t: MergeTxRow) -> Option<i64> {
+    if !t.authorized_date.is_empty() {
+        if ymd_to_days(t.authorized_date) is .Some(d) { return .Some(d) }
+    }
+    ymd_to_days(t.date)
+}
+
+priv fn merge_abs_i64(v: i64) -> i64 {
+    if v < 0 { -v } else { v }
+}
+
+priv fn merge_opt_text(s: str) -> bsqlite.OwnedVal {
+    let trimmed = s.trim()
+    if trimmed.is_empty() { bsqlite.OwnedVal.Null } else { bsqlite.OwnedVal.text(trimmed) }
+}
+
+priv fn merge_accounts_tx(
+    mut db: bsqlite.Database,
+    source_id: i64,
+    target_id: i64,
+    now_s: i64,
+) -> AccountMergeReport needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let src_meta = db.query_params(
+        "SELECT COALESCE(institution_id, 0), COALESCE(external_id, ''), name, COALESCE(display_name, ''), COALESCE(mask, ''), currency, current_balance_cents, available_balance_cents, COALESCE(balance_updated_at, 0) FROM accounts WHERE id = ? LIMIT 1",
+        [bsqlite.OwnedVal.Int(source_id)],
+    )?
+    let tgt_meta = db.query_params(
+        "SELECT COALESCE(institution_id, 0), COALESCE(external_id, ''), name, COALESCE(display_name, ''), COALESCE(mask, ''), currency, current_balance_cents, available_balance_cents, COALESCE(balance_updated_at, 0) FROM accounts WHERE id = ? LIMIT 1",
+        [bsqlite.OwnedVal.Int(target_id)],
+    )?
+
+    let src_inst = cell_i64(src_meta, 0, 0)?
+    let src_ext = cell_str(src_meta, 0, 1)?
+    let src_name = cell_str(src_meta, 0, 2)?
+    let src_mask = cell_str(src_meta, 0, 4)?
+    let src_cur = cell_str(src_meta, 0, 5)?
+    let src_bal = cell_i64(src_meta, 0, 6)?
+    let src_avail_cell = src_meta.cell(0, 7)
+    let src_avail: bsqlite.OwnedVal = match src_avail_cell {
+        .Some(.Int(v)) => bsqlite.OwnedVal.Int(v)
+        _ => bsqlite.OwnedVal.Null
+    }
+    let src_bal_at = cell_i64(src_meta, 0, 8)?
+
+    let tgt_ext = cell_str(tgt_meta, 0, 1)?
+    let tgt_name = cell_str(tgt_meta, 0, 2)?
+    let tgt_dn = cell_str(tgt_meta, 0, 3)?
+
+    let src_live = is_live_external_id(src_ext)
+    let tgt_live = is_live_external_id(tgt_ext)
+
+    // Preserve live sync connection regardless of merge direction.
+    if src_live && !tgt_live {
+        let _ = db.exec_params(
+            "UPDATE accounts SET institution_id = NULL, external_id = NULL WHERE id = ?",
+            [bsqlite.OwnedVal.Int(source_id)],
+        )?
+        let keep_dn = if !tgt_dn.trim().is_empty() { tgt_dn.trim() } else { tgt_name.trim() }
+        let inst_val = if src_inst > 0 { bsqlite.OwnedVal.Int(src_inst) } else { bsqlite.OwnedVal.Null }
+        let bal_at_val = if src_bal_at > 0 { bsqlite.OwnedVal.Int(src_bal_at) } else { bsqlite.OwnedVal.Null }
+        let _ = db.exec_params(
+            "UPDATE accounts SET institution_id = ?, external_id = ?, name = ?, display_name = ?, mask = COALESCE(?, mask), currency = ?, current_balance_cents = ?, available_balance_cents = COALESCE(?, available_balance_cents), balance_updated_at = COALESCE(?, balance_updated_at) WHERE id = ?",
+            [
+                move inst_val,
+                bsqlite.OwnedVal.text(src_ext.trim()),
+                bsqlite.OwnedVal.text(src_name),
+                bsqlite.OwnedVal.text(keep_dn),
+                merge_opt_text(src_mask),
+                bsqlite.OwnedVal.text(src_cur),
+                bsqlite.OwnedVal.Int(src_bal),
+                move src_avail,
+                move bal_at_val,
+                bsqlite.OwnedVal.Int(target_id),
+            ],
+        )?
+    }
+
+    let s_txs = load_merge_txs(mut db, source_id)?
+    let t_txs = load_merge_txs(mut db, target_id)?
+    let used_t = Set.new<i64>()
+    let pairs = Map.new<i64, u64>()
+
+    // Pass 1: exact non-empty external_id match
+    for s in s_txs {
+        if s.external_id.trim().is_empty() { continue }
+        for j in 0..t_txs.len() {
+            let t = t_txs[j]
+            if used_t.contains(t.id) { continue }
+            if t.external_id.trim() == s.external_id.trim() {
+                used_t.insert(t.id)
+                pairs.insert(s.id, j)
+                break
+            }
+        }
+    }
+
+    // Pass 2: exact date or authorized_date + exact amount across different import sources
+    for s in s_txs {
+        if pairs.lookup(s.id).is_some() { continue }
+        for j in 0..t_txs.len() {
+            let t = t_txs[j]
+            if used_t.contains(t.id) { continue }
+            if s.import_source == t.import_source { continue }
+            if s.amount_cents != t.amount_cents { continue }
+            if merge_dates_match_exact(s, t) {
+                used_t.insert(t.id)
+                pairs.insert(s.id, j)
+                break
+            }
+        }
+    }
+
+    // Pass 3: +/-3 calendar days + exact amount across different import sources
+    for s in s_txs {
+        if pairs.lookup(s.id).is_some() { continue }
+        let .Some(s_days) = merge_eff_days(s) else { continue }
+        let best_j: Option<u64> = .None
+        let best_diff: i64 = 99
+        for j in 0..t_txs.len() {
+            let t = t_txs[j]
+            if used_t.contains(t.id) { continue }
+            if s.import_source == t.import_source { continue }
+            if s.amount_cents != t.amount_cents { continue }
+            let .Some(t_days) = merge_eff_days(t) else { continue }
+            let diff = merge_abs_i64(s_days - t_days)
+            if diff <= 3 && diff < best_diff {
+                best_diff = diff
+                best_j = .Some(j)
+            }
+        }
+        if best_j is .Some(j) {
+            used_t.insert(t_txs[j].id)
+            pairs.insert(s.id, j)
+        }
+    }
+
+    let deduped: i64 = 0
+    let moved: i64 = 0
+
+    for s in s_txs {
+        if pairs.lookup(s.id) is .Some(j) {
+            let t = t_txs[j]
+            // Preserve live bank external_id so future syncs never recreate duplicates.
+            let kept_ext = if is_live_external_id(t.external_id) {
+                t.external_id.trim()
+            } else if is_live_external_id(s.external_id) {
+                s.external_id.trim()
+            } else if !t.external_id.trim().is_empty() {
+                t.external_id.trim()
+            } else {
+                s.external_id.trim()
+            }
+
+            // Preserve curated Monarch or user-locked category, merchant, notes, tags, and splits.
+            let prefer_s_cat = if t.category_locked {
+                false
+            } else if s.category_locked {
+                true
+            } else if t.category_id == 0 && s.category_id > 0 {
+                true
+            } else if s.category_id > 0 && s.import_source == "monarch_csv" && t.import_source == "simplefin" {
+                true
+            } else {
+                false
+            }
+            let kept_cat_id = if prefer_s_cat { s.category_id } else { t.category_id }
+            let kept_locked = t.category_locked || s.category_locked
+            let kept_merchant = if prefer_s_cat && !s.merchant_name.trim().is_empty() {
+                s.merchant_name.trim()
+            } else if !t.merchant_name.trim().is_empty() {
+                t.merchant_name.trim()
+            } else {
+                s.merchant_name.trim()
+            }
+            let kept_raw_desc = if is_live_external_id(t.external_id) && !t.raw_description.trim().is_empty() {
+                t.raw_description.trim()
+            } else if is_live_external_id(s.external_id) && !s.raw_description.trim().is_empty() {
+                s.raw_description.trim()
+            } else if !t.raw_description.trim().is_empty() {
+                t.raw_description.trim()
+            } else {
+                s.raw_description.trim()
+            }
+            let kept_posted = if is_live_external_id(t.external_id) && !t.posted_date.is_empty() {
+                t.posted_date.clone()
+            } else if is_live_external_id(s.external_id) && !s.posted_date.is_empty() {
+                s.posted_date.clone()
+            } else if !t.posted_date.is_empty() {
+                t.posted_date.clone()
+            } else {
+                s.posted_date.clone()
+            }
+            let kept_auth = if !t.authorized_date.is_empty() {
+                t.authorized_date.clone()
+            } else {
+                s.authorized_date.clone()
+            }
+            let kept_notes = if !t.notes.trim().is_empty() && (t.import_source == "monarch_csv" || s.notes.trim().is_empty()) {
+                t.notes.clone()
+            } else if !s.notes.trim().is_empty() {
+                s.notes.clone()
+            } else {
+                t.notes.clone()
+            }
+            let kept_pending = t.is_pending && s.is_pending
+            let kept_hidden = t.is_hidden || s.is_hidden
+            let kept_review = t.needs_review && s.needs_review
+            let kept_source = if t.import_source == "simplefin" || s.import_source == "simplefin" {
+                "simplefin"
+            } else {
+                t.import_source.clone()
+            }
+
+            // Copy tags & splits before deleting source duplicate
+            let _ = db.exec_params(
+                "INSERT OR IGNORE INTO transaction_tags (transaction_id, tag_id) SELECT ?, tag_id FROM transaction_tags WHERE transaction_id = ?",
+                [bsqlite.OwnedVal.Int(t.id), bsqlite.OwnedVal.Int(s.id)],
+            )?
+            let t_splits = db.query_params(
+                "SELECT COUNT(*) FROM transaction_splits WHERE transaction_id = ?",
+                [bsqlite.OwnedVal.Int(t.id)],
+            )?
+            if !t_splits.is_empty() && cell_i64(t_splits, 0, 0)? == 0 {
+                let _ = db.exec_params(
+                    "UPDATE transaction_splits SET transaction_id = ? WHERE transaction_id = ?",
+                    [bsqlite.OwnedVal.Int(t.id), bsqlite.OwnedVal.Int(s.id)],
+                )?
+            }
+
+            // Preserve valid external transfer link if target was unpaired
+            let next_pair_id = t.transfer_pair_id
+            if next_pair_id == 0 && s.transfer_pair_id > 0 && s.transfer_pair_id != t.id {
+                let _ = db.exec_params(
+                    "UPDATE transactions SET transfer_pair_id = ? WHERE id = ? AND account_id != ? AND account_id != ?",
+                    [
+                        bsqlite.OwnedVal.Int(t.id),
+                        bsqlite.OwnedVal.Int(s.transfer_pair_id),
+                        bsqlite.OwnedVal.Int(source_id),
+                        bsqlite.OwnedVal.Int(target_id),
+                    ],
+                )?
+                let chk = db.query_params(
+                    "SELECT id FROM transactions WHERE id = ? AND transfer_pair_id = ? LIMIT 1",
+                    [bsqlite.OwnedVal.Int(s.transfer_pair_id), bsqlite.OwnedVal.Int(t.id)],
+                )?
+                if !chk.is_empty() {
+                    next_pair_id = s.transfer_pair_id
+                }
+            }
+            let _ = db.exec_params(
+                "UPDATE transactions SET transfer_pair_id = NULL WHERE transfer_pair_id = ?",
+                [bsqlite.OwnedVal.Int(s.id)],
+            )?
+
+            // Delete duplicate first so updating target's external_id cannot violate UNIQUE(account_id, external_id)
+            let _ = db.exec_params(
+                "DELETE FROM transactions WHERE id = ?",
+                [bsqlite.OwnedVal.Int(s.id)],
+            )?
+            let cat_val = if kept_cat_id > 0 { bsqlite.OwnedVal.Int(kept_cat_id) } else { bsqlite.OwnedVal.Null }
+            let pair_val = if next_pair_id > 0 { bsqlite.OwnedVal.Int(next_pair_id) } else { bsqlite.OwnedVal.Null }
+            let _ = db.exec_params(
+                r#"
+                UPDATE transactions
+                SET external_id = ?,
+                    posted_date = ?,
+                    authorized_date = ?,
+                    merchant_name = ?,
+                    raw_description = ?,
+                    category_id = ?,
+                    category_locked = ?,
+                    notes = ?,
+                    is_pending = ?,
+                    is_hidden = ?,
+                    needs_review = ?,
+                    transfer_pair_id = ?,
+                    import_source = ?,
+                    updated_at = ?
+                WHERE id = ?
+                "#,
+                [
+                    merge_opt_text(kept_ext),
+                    merge_opt_text(kept_posted),
+                    merge_opt_text(kept_auth),
+                    bsqlite.OwnedVal.text(kept_merchant),
+                    bsqlite.OwnedVal.text(kept_raw_desc),
+                    move cat_val,
+                    bsqlite.OwnedVal.Int(if kept_locked { 1 } else { 0 }),
+                    bsqlite.OwnedVal.text(kept_notes),
+                    bsqlite.OwnedVal.Int(if kept_pending { 1 } else { 0 }),
+                    bsqlite.OwnedVal.Int(if kept_hidden { 1 } else { 0 }),
+                    bsqlite.OwnedVal.Int(if kept_review { 1 } else { 0 }),
+                    move pair_val,
+                    bsqlite.OwnedVal.text(kept_source),
+                    bsqlite.OwnedVal.Int(now_s),
+                    bsqlite.OwnedVal.Int(t.id),
+                ],
+            )?
+            deduped = deduped + 1
+        } else {
+            let _ = db.exec_params(
+                "UPDATE transactions SET account_id = ?, updated_at = ? WHERE id = ?",
+                [
+                    bsqlite.OwnedVal.Int(target_id),
+                    bsqlite.OwnedVal.Int(now_s),
+                    bsqlite.OwnedVal.Int(s.id),
+                ],
+            )?
+            moved = moved + 1
+        }
+    }
+
+    // Move non-overlapping balance snapshots; prefer live 'sync' snapshots on overlapping dates.
+    let snap_cnt_rows = db.query_params(
+        "SELECT COUNT(*) FROM balance_snapshots s WHERE s.account_id = ? AND NOT EXISTS (SELECT 1 FROM balance_snapshots t WHERE t.account_id = ? AND t.date = s.date)",
+        [bsqlite.OwnedVal.Int(source_id), bsqlite.OwnedVal.Int(target_id)],
+    )?
+    let snapshots_moved = if !snap_cnt_rows.is_empty() { cell_i64(snap_cnt_rows, 0, 0)? } else { 0 }
+    if src_live && !tgt_live {
+        let _ = db.exec_params(
+            "INSERT OR REPLACE INTO balance_snapshots (account_id, date, balance_cents, source) SELECT ?, date, balance_cents, source FROM balance_snapshots WHERE account_id = ? AND source = 'sync'",
+            [bsqlite.OwnedVal.Int(target_id), bsqlite.OwnedVal.Int(source_id)],
+        )?
+    }
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO balance_snapshots (account_id, date, balance_cents, source) SELECT ?, date, balance_cents, source FROM balance_snapshots WHERE account_id = ?",
+        [bsqlite.OwnedVal.Int(target_id), bsqlite.OwnedVal.Int(source_id)],
+    )?
+
+    // Re-point rules, recurring items, holdings, and holding snapshots.
+    let _ = db.exec_params(
+        "UPDATE rules SET match_account_id = ? WHERE match_account_id = ?",
+        [bsqlite.OwnedVal.Int(target_id), bsqlite.OwnedVal.Int(source_id)],
+    )?
+    let _ = db.exec_params(
+        "UPDATE recurring_items SET account_id = ? WHERE account_id = ?",
+        [bsqlite.OwnedVal.Int(target_id), bsqlite.OwnedVal.Int(source_id)],
+    )?
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO holdings (account_id, symbol, name, asset_class, quantity_micros, price_cents, value_cents, cost_basis_cents, updated_at) SELECT ?, symbol, name, asset_class, quantity_micros, price_cents, value_cents, cost_basis_cents, updated_at FROM holdings WHERE account_id = ?",
+        [bsqlite.OwnedVal.Int(target_id), bsqlite.OwnedVal.Int(source_id)],
+    )?
+    let _ = db.exec_params(
+        "INSERT OR IGNORE INTO holding_snapshots (account_id, date, symbol, quantity_micros, value_cents) SELECT ?, date, symbol, quantity_micros, value_cents FROM holding_snapshots WHERE account_id = ?",
+        [bsqlite.OwnedVal.Int(target_id), bsqlite.OwnedVal.Int(source_id)],
+    )?
+
+    // Clear any self-referencing intra-account transfer links created by merging.
+    let _ = db.exec_params(
+        "UPDATE transactions SET transfer_pair_id = NULL WHERE account_id = ? AND transfer_pair_id IN (SELECT id FROM transactions WHERE account_id = ?)",
+        [bsqlite.OwnedVal.Int(target_id), bsqlite.OwnedVal.Int(target_id)],
+    )?
+
+    let _ = db.exec_params(
+        "DELETE FROM accounts WHERE id = ?",
+        [bsqlite.OwnedVal.Int(source_id)],
+    )?
+
+    AccountMergeReport {
+        kept_account_id: target_id,
+        removed_account_id: source_id,
+        transactions_moved: moved,
+        transactions_deduped: deduped,
+        snapshots_moved,
+    }
+}
+
+/// Merges `source_id` into `target_id` inside one SQLite transaction, preserving live bank sync
+/// links, combining overlapping Monarch/SimpleFIN transactions without losing categories, and
+/// transferring balance snapshots, rules, recurring items, and holdings.
+pub fn merge_accounts(
+    mut db: bsqlite.Database,
+    source_id: i64,
+    target_id: i64,
+    now_s: i64,
+) -> AccountMergeReport needs { std.sys.Fs } fails { StoreWriteError } {
+    if source_id <= 0 || target_id <= 0 {
+        fail StoreWriteError.Invalid("both source_account_id and target_account_id are required")
+    }
+    if source_id == target_id {
+        fail StoreWriteError.Invalid("cannot merge an account into itself")
+    }
+    let src_opt = (try get_account(mut db, source_id)).ok() ?? fail StoreWriteError.Db
+    if src_opt.is_none() { fail StoreWriteError.NotFound }
+    let tgt_opt = (try get_account(mut db, target_id)).ok() ?? fail StoreWriteError.Db
+    if tgt_opt.is_none() { fail StoreWriteError.NotFound }
+
+    let _ = (try db.exec("BEGIN IMMEDIATE")).ok() ?? fail StoreWriteError.Db
+    errdefer { let _ = try db.exec("ROLLBACK") }
+    let res: Option<AccountMergeReport> = try merge_accounts_tx(mut db, source_id, target_id, now_s)
+    let .Some(rep) = move res else { fail StoreWriteError.Db }
+    let _ = (try db.exec("COMMIT")).ok() ?? fail StoreWriteError.Db
+    move rep
 }
 
 /// Returns a Monarch-style default emoji icon for a category name and kind.

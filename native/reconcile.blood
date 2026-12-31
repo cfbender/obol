@@ -250,19 +250,64 @@ priv fn upsert_sync_account(
         }
     }
 
-    // 2. Seamless Monarch CSV takeover: match existing Monarch-imported account by name
+    // 2. Seamless Monarch CSV takeover: exact name/display_name match, or unique transaction-overlap match
     if acct_id == 0 {
         let adopt = db.query_params(
-            "SELECT id FROM accounts WHERE (external_id IS NULL OR external_id LIKE 'monarch:%') AND LOWER(name) = LOWER(?) LIMIT 1",
-            [bsqlite.OwnedVal.text(clean_name)],
+            "SELECT id FROM accounts WHERE (external_id IS NULL OR external_id LIKE 'monarch:%') AND (LOWER(name) = LOWER(?) OR LOWER(COALESCE(display_name, '')) = LOWER(?)) LIMIT 1",
+            [bsqlite.OwnedVal.text(clean_name), bsqlite.OwnedVal.text(clean_name)],
         )?
         if !adopt.is_empty() {
             acct_id = cell_i64(adopt, 0, 0)?
+        } else if acct.transactions.len() >= 2 {
+            let cands = db.query(
+                "SELECT id FROM accounts WHERE (external_id IS NULL OR external_id LIKE 'monarch:%') ORDER BY id ASC",
+            )?
+            let best_id: i64 = 0
+            let best_hits: i64 = 0
+            let second_hits: i64 = 0
+            for ci in 0..cands.len() {
+                let cid = cell_i64(cands, ci, 0)?
+                let hits: i64 = 0
+                for tx in acct.transactions {
+                    if tx.is_pending { continue }
+                    let match_date = if !tx.authorized_date.trim().is_empty() {
+                        tx.authorized_date.trim()
+                    } else {
+                        tx.date.trim()
+                    }
+                    if match_date.is_empty() { continue }
+                    let m = db.query_params(
+                        "SELECT id FROM transactions WHERE account_id = ? AND import_source = 'monarch_csv' AND amount_cents = ? AND (date = ? OR date = ?) LIMIT 1",
+                        [
+                            bsqlite.OwnedVal.Int(cid),
+                            bsqlite.OwnedVal.Int(tx.amount_cents),
+                            bsqlite.OwnedVal.text(match_date),
+                            bsqlite.OwnedVal.text(tx.date.trim()),
+                        ],
+                    )?
+                    if !m.is_empty() {
+                        hits = hits + 1
+                    }
+                }
+                if hits > best_hits {
+                    second_hits = best_hits
+                    best_hits = hits
+                    best_id = cid
+                } else if hits > second_hits {
+                    second_hits = hits
+                }
+            }
+            if best_id > 0 && best_hits >= 2 && best_hits > second_hits {
+                acct_id = best_id
+            }
+        }
+        if acct_id > 0 {
             let _ = db.exec_params(
-                "UPDATE accounts SET institution_id = ?, external_id = COALESCE(?, external_id), currency = ? WHERE id = ?",
+                "UPDATE accounts SET institution_id = ?, external_id = COALESCE(?, external_id), name = ?, display_name = COALESCE(NULLIF(TRIM(display_name), ''), name), currency = ? WHERE id = ?",
                 [
                     bsqlite.OwnedVal.Int(inst_id),
                     opt_text(acct.external_id),
+                    bsqlite.OwnedVal.text(clean_name),
                     bsqlite.OwnedVal.text(clean_cur),
                     bsqlite.OwnedVal.Int(acct_id),
                 ],
@@ -675,23 +720,64 @@ pub fn reconcile_batch(mut db: bsqlite.Database, batch: SyncBatch, now_s: i64) -
                     continue
                 }
 
-                // Step 3: Adopt overlapping Monarch CSV row (same account, date, exact cents, monarch or null external_id)
+                // Step 3: Adopt overlapping Monarch CSV row (exact authorized/posted date, or within +/-3 days)
                 if !tx.external_id.trim().is_empty() {
-                    let overlap = db.query_params(
-                        "SELECT id FROM transactions WHERE account_id = ? AND (external_id IS NULL OR external_id LIKE 'monarch:%') AND import_source = 'monarch_csv' AND date = ? AND amount_cents = ? ORDER BY id ASC LIMIT 1",
-                        [
-                            bsqlite.OwnedVal.Int(acct_id),
-                            bsqlite.OwnedVal.text(tx_date),
-                            bsqlite.OwnedVal.Int(tx.amount_cents),
-                        ],
-                    )?
-                    if !overlap.is_empty() {
-                        let ov_id = cell_i64(overlap, 0, 0)?
+                    let auth_d = tx.authorized_date.trim()
+                    let ov_id: i64 = 0
+                    let exact_ov = if !auth_d.is_empty() {
+                        db.query_params(
+                            "SELECT id FROM transactions WHERE account_id = ? AND (external_id IS NULL OR external_id LIKE 'monarch:%') AND import_source = 'monarch_csv' AND amount_cents = ? AND (date = ? OR date = ?) ORDER BY CASE WHEN date = ? THEN 0 ELSE 1 END, id ASC LIMIT 1",
+                            [
+                                bsqlite.OwnedVal.Int(acct_id),
+                                bsqlite.OwnedVal.Int(tx.amount_cents),
+                                bsqlite.OwnedVal.text(auth_d),
+                                bsqlite.OwnedVal.text(tx_date),
+                                bsqlite.OwnedVal.text(auth_d),
+                            ],
+                        )?
+                    } else {
+                        db.query_params(
+                            "SELECT id FROM transactions WHERE account_id = ? AND (external_id IS NULL OR external_id LIKE 'monarch:%') AND import_source = 'monarch_csv' AND date = ? AND amount_cents = ? ORDER BY id ASC LIMIT 1",
+                            [
+                                bsqlite.OwnedVal.Int(acct_id),
+                                bsqlite.OwnedVal.text(tx_date),
+                                bsqlite.OwnedVal.Int(tx.amount_cents),
+                            ],
+                        )?
+                    }
+                    if !exact_ov.is_empty() {
+                        ov_id = cell_i64(exact_ov, 0, 0)?
+                    } else {
+                        let ref_date = if !auth_d.is_empty() { auth_d } else { tx_date }
+                        if ymd_to_days(ref_date) is .Some(ref_days) {
+                            let near = db.query_params(
+                                "SELECT id, date FROM transactions WHERE account_id = ? AND (external_id IS NULL OR external_id LIKE 'monarch:%') AND import_source = 'monarch_csv' AND amount_cents = ? ORDER BY date DESC, id ASC",
+                                [
+                                    bsqlite.OwnedVal.Int(acct_id),
+                                    bsqlite.OwnedVal.Int(tx.amount_cents),
+                                ],
+                            )?
+                            let best_diff: i64 = 99
+                            for nr in 0..near.len() {
+                                let cid = cell_i64(near, nr, 0)?
+                                let cd_str = cell_str(near, nr, 1)?
+                                if ymd_to_days(cd_str) is .Some(cd) {
+                                    let diff = abs_i64(ref_days - cd)
+                                    if diff <= 3 && diff < best_diff {
+                                        best_diff = diff
+                                        ov_id = cid
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if ov_id > 0 {
                         let _ = db.exec_params(
-                            "UPDATE transactions SET external_id = ?, posted_date = COALESCE(?, posted_date), updated_at = ? WHERE id = ?",
+                            "UPDATE transactions SET external_id = ?, posted_date = COALESCE(?, posted_date), authorized_date = COALESCE(?, authorized_date), updated_at = ? WHERE id = ?",
                             [
                                 bsqlite.OwnedVal.text(tx.external_id.trim()),
                                 opt_text(tx.posted_date),
+                                opt_text(tx.authorized_date),
                                 bsqlite.OwnedVal.Int(now_s),
                                 bsqlite.OwnedVal.Int(ov_id),
                             ],

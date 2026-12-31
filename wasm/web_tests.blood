@@ -460,6 +460,33 @@ test "monarch date groups emoji picker bulk edit detail sheet and category setti
     assert saved_acct.requests[0].path == "/api/v1/accounts/7"
     assert saved_acct.requests[0].body.contains("Primary Checking")
 
+    // Account merge UI inside Edit account sheet emits POST /api/v1/accounts/merge
+    let _ = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "accounts",
+        ok: true,
+        payload: "{\"total_assets_cents\":100000,\"total_liabilities_cents\":-50000,\"net_worth_cents\":50000,\"accounts\":[{\"id\":3,\"institution_name\":\"\",\"name\":\"CREDIT CARD (...6225)\",\"display_name\":\"CREDIT CARD (...6225)\",\"account_type\":\"credit\",\"current_balance_cents\":-50000,\"include_in_net_worth\":true,\"is_hidden\":false,\"is_closed\":false,\"transaction_count\":1449,\"snapshot_count\":972},{\"id\":18,\"institution_name\":\"Chase Bank\",\"name\":\"Chase Sapphire Preferred (0328)\",\"display_name\":\"Chase Sapphire Preferred (0328)\",\"account_type\":\"credit\",\"current_balance_cents\":-50000,\"include_in_net_worth\":true,\"is_hidden\":false,\"is_closed\":false,\"transaction_count\":46,\"snapshot_count\":1}]}",
+    })
+    let ae_merge = reduce_action(mut s, ActionInput { action: "open_acct_edit", tx_id: 3 })
+    assert ae_merge.html.contains("Merge into another account")
+    assert ae_merge.html.contains("Chase Sapphire Preferred (0328)")
+    let _ = reduce_action(mut s, ActionInput { action: "acct_merge_target", value: "18" })
+    let armed = reduce_action(mut s, ActionInput { action: "acct_merge_arm" })
+    assert armed.html.contains("Confirm merge")
+    let confirmed = reduce_action(mut s, ActionInput { action: "acct_merge_confirm" })
+    assert confirmed.requests.len() == 1
+    assert confirmed.requests[0].method == "POST"
+    assert confirmed.requests[0].path == "/api/v1/accounts/merge"
+    assert confirmed.requests[0].body.contains("\"source_account_id\":3")
+    assert confirmed.requests[0].body.contains("\"target_account_id\":18")
+    let merged_ui = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "merge_account",
+        ok: true,
+        payload: "{\"kept_account_id\":18,\"removed_account_id\":3,\"transactions_moved\":1411,\"transactions_deduped\":38,\"snapshots_moved\":972}",
+    })
+    assert merged_ui.html.contains("1411 moved, 38 duplicates combined")
+
     // Web SimpleFIN connect & disconnect actions in Settings
     let _ = reduce_action(mut s, ActionInput { action: "navigate", path: "/settings" })
     let _ = reduce_action(mut s, ActionInput { action: "sf_token_input", value: "https://u:p@beta-bridge.simplefin.org/simplefin" })
