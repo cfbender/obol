@@ -338,8 +338,6 @@ priv fn render_account_group(accounts: Vec<AccountSummary>, title: str) -> str {
     let out = "<section class=\"ledger-section\"><div class=\"acct-group-head\"><h2 class=\"section-title\">${escape_html(title)}</h2><div class=\"group-total num\">${escape_html(format_usd(group_total))}</div></div><div class=\"acct-list\">"
     for a in matched {
         let bal_cls = if a.current_balance_cents < 0 { "acct-bal num neg" } else { "acct-bal num" }
-        let tx_word = if a.transaction_count == 1 { "entry" } else { "entries" }
-        let snap_word = if a.snapshot_count == 1 { "snapshot" } else { "snapshots" }
         let type_lbl = format_account_type(a.account_type)
         let sub_lbl = if a.institution_name.is_empty() { type_lbl.clone() } else { "${a.institution_name}, $type_lbl" }
         out.push("<div class=\"acct-row\" role=\"button\" tabindex=\"0\" data-action=\"open_account\" data-tx=\"${a.id}\">")
@@ -347,7 +345,6 @@ priv fn render_account_group(accounts: Vec<AccountSummary>, title: str) -> str {
         if a.is_hidden { out.push("<span class=\"status-tag\">Hidden</span>") }
         if a.is_closed { out.push("<span class=\"status-tag\">Closed</span>") }
         out.push("</div><div class=\"acct-inst\">${escape_html(sub_lbl)}</div></div>")
-        out.push("<div class=\"acct-activity num\"><span>${a.transaction_count} $tx_word</span><span>${a.snapshot_count} $snap_word</span></div>")
         out.push("<div class=\"acct-right\"><div class=\"$bal_cls\">${escape_html(format_usd(a.current_balance_cents))}</div>")
         out.push("<button type=\"button\" class=\"btn-icon acct-edit-btn\" data-action=\"open_acct_edit\" data-tx=\"${a.id}\" title=\"Edit account\" aria-label=\"Edit ${escape_html(a.display_name)}\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M13.8 3.6l2.6 2.6-9.5 9.5-3.4.8.8-3.4 9.5-9.5z\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linejoin=\"round\"/></svg></button>")
         out.push("</div></div>")

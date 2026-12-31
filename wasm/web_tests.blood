@@ -444,12 +444,14 @@ test "monarch date groups emoji picker bulk edit detail sheet and category setti
 
     // Account customization sheet emits PATCH /api/v1/accounts/{id}
     let _ = reduce_action(mut s, ActionInput { action: "navigate", path: "/accounts" })
-    let _ = reduce_action(mut s, ActionInput {
+    let acct_page = reduce_action(mut s, ActionInput {
         action: "response",
         kind: "accounts",
         ok: true,
         payload: "{\"total_assets_cents\":100000,\"total_liabilities_cents\":0,\"net_worth_cents\":100000,\"accounts\":[{\"id\":7,\"institution_name\":\"Chase\",\"name\":\"TOTAL CHECKING\",\"display_name\":\"TOTAL CHECKING\",\"account_type\":\"checking\",\"current_balance_cents\":100000,\"include_in_net_worth\":true,\"is_hidden\":false,\"is_closed\":false,\"transaction_count\":3,\"snapshot_count\":1}]}",
     })
+    assert !acct_page.html.contains("3 entries")
+    assert !acct_page.html.contains("1 snapshot")
     let ae = reduce_action(mut s, ActionInput { action: "open_acct_edit", tx_id: 7 })
     assert ae.html.contains("Edit account")
     assert ae.html.contains("TOTAL CHECKING")

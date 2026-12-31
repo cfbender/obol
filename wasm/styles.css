@@ -1153,7 +1153,7 @@ code {
 .acct-row {
   width: 100%;
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) auto;
   align-items: center;
   gap: 16px;
   padding: 13px 8px;
@@ -2129,11 +2129,6 @@ code {
     grid-column: 2;
     grid-row: 1;
     align-self: center;
-  }
-
-  .acct-activity {
-    grid-column: 1 / -1;
-    grid-row: 2;
   }
 }
 
