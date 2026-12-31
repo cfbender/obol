@@ -5,6 +5,7 @@ pub struct BudgetCategoryRow {
     pub category_id: i64,
     pub group_name: str,
     pub category_name: str,
+    pub category_icon: str = "",
     pub kind: str,
     pub rollover_enabled: bool,
     pub planned_cents: i64,
@@ -251,7 +252,7 @@ pub fn get_budget_month(mut db: bsqlite.Database, raw_month: str, now_s: i64) ->
 
     let c_rows = db.query(
         r#"
-        SELECT id, group_name, name, kind, rollover_enabled
+        SELECT id, group_name, name, kind, rollover_enabled, COALESCE(icon, '')
         FROM categories
         WHERE is_hidden = 0 AND kind != 'transfer'
         ORDER BY kind ASC, group_name ASC, sort_order ASC, name ASC
@@ -270,6 +271,7 @@ pub fn get_budget_month(mut db: bsqlite.Database, raw_month: str, now_s: i64) ->
         let cname = cell_str(c_rows, r, 2)?
         let kind = cell_str(c_rows, r, 3)?
         let roll_on = cell_i64(c_rows, r, 4)? != 0
+        let cicon = resolve_category_icon(cell_str(c_rows, r, 5)?, cname, kind)
 
         let planned = planned_map.lookup(cid) ?? 0
         let raw_net = spend_map.lookup(cid) ?? 0
@@ -297,6 +299,7 @@ pub fn get_budget_month(mut db: bsqlite.Database, raw_month: str, now_s: i64) ->
             category_id: cid,
             group_name: move gname,
             category_name: move cname,
+            category_icon: move cicon,
             kind: move kind,
             rollover_enabled: roll_on,
             planned_cents: planned,

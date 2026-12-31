@@ -88,13 +88,15 @@ priv fn ensure_category(mut db: bsqlite.Database, raw_name: str, amount_cents: i
 
     let kind = infer_category_kind(name, amount_cents)
     let group_name = infer_category_group(kind)
+    let icon = default_category_icon(name, kind)
     let ins_params: Vec<bsqlite.OwnedVal> = [
         bsqlite.OwnedVal.text(group_name),
         bsqlite.OwnedVal.text(name),
         bsqlite.OwnedVal.text(kind),
+        bsqlite.OwnedVal.text(icon),
     ]
     let _ = db.exec_params(
-        "INSERT INTO categories (group_name, name, kind) VALUES (?, ?, ?)",
+        "INSERT INTO categories (group_name, name, kind, icon) VALUES (?, ?, ?, ?)",
         ins_params.view_of(),
     )?
     created = created + 1

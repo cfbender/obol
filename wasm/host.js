@@ -134,6 +134,7 @@ root.addEventListener('click', (e) => {
   if (nav) {
     e.preventDefault();
     send({ action: 'navigate', path: nav.dataset.nav });
+    window.scrollTo(0, 0);
     return;
   }
   const btn = e.target.closest('[data-action]');
@@ -152,8 +153,19 @@ root.addEventListener('click', (e) => {
 
 document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') {
-    if (root.querySelector('.editor-row')) {
+    if (root.querySelector('.sheet-backdrop, .editor-row, .bulk-bar, .cat-emoji-pop')) {
       send({ action: 'escape' });
+    }
+    return;
+  }
+  if (e.key === '/' && !e.metaKey && !e.ctrlKey && !e.altKey) {
+    const tag = document.activeElement?.tagName;
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+      const search = root.querySelector('.search-input');
+      if (search) {
+        e.preventDefault();
+        search.focus();
+      }
     }
   }
 });

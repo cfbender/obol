@@ -1060,3 +1060,127 @@ test "http ai settings save clear and never leak api key" {
         }
     }
 }
+
+test "category emoji defaults custom icon patch and bulk transaction edit" {
+    assert default_category_icon("Groceries", "expense") == "🍏"
+    assert default_category_icon("Restaurants & Bars", "expense") == "🍽️"
+    assert default_category_icon("Gas", "expense") == "⛽"
+    assert default_category_icon("Transfer", "transfer") == "🔁"
+    assert default_category_icon("Paychecks", "income") == "💵"
+    assert default_category_icon("Coffee", "expense") == "☕"
+    assert default_category_icon("Alcohol", "expense") == "🍷"
+    assert default_category_icon("Public Transportation", "expense") == "🚃"
+    assert default_category_icon("Federal Income Tax", "income") == "🏛️"
+    assert default_category_icon("State Income Tax", "income") == "🏛️"
+    assert default_category_icon("Taxi & Ride Sharing", "expense") == "🚕"
+    assert default_category_icon("Books & Supplies", "expense") == "📚"
+    assert default_category_icon("Employee Wages & Contract Labor", "expense") == "💼"
+    assert default_category_icon("Uncategorized", "expense") == "❓"
+
+    provide { std.sys.Host } {
+        let now_s: i64 = 1798502400
+        let db_path = "/tmp/obol_cat_bulk_http_test.db"
+        let _ = try std.sys.Fs.remove(db_path)
+        defer { let _ = try std.sys.Fs.remove(db_path) }
+        {
+            let db = open_db(db_path, now_s)?
+            defer db.close()
+            let csv = "Date,Merchant,Category,Account,Original Statement,Notes,Amount,Tags\n2026-12-21,Google,,Chase,GOOGLE ONE,,-18.83,\n2026-12-21,Tesla,,Chase,TESLA SUPERCHARGER,,-25.53,\n"
+            let _ = import_monarch_transactions(mut db, csv, now_s)?
+        }
+
+        provide { OpenSSL } {
+        provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: "" }) } {
+            let hdrs = "X-Obol-Client: web\r\nContent-Type: application/json\r\n"
+
+            // Create custom category with emoji
+            let cr = http.call(
+                .Post,
+                "/api/v1/categories",
+                hdrs,
+                std.json.encode(CategoryCreate { name: "EV Charging", kind: "expense", icon: "🔋" }),
+            )
+            assert cr.status == 201
+            let cr_body = std.text.from_utf8_slice(cr.body.as_bytes())?
+            let created = std.json.decode<CategorySummary>(cr_body)?
+            assert created.icon == "🔋"
+
+            // Customize emoji via PATCH
+            let pt = http.call(
+                .Patch,
+                "/api/v1/categories/${created.id}",
+                hdrs,
+                std.json.encode(CategoryPatch { icon: .Some("⚡") }),
+            )
+            assert pt.status == 200
+            let pt_body = std.text.from_utf8_slice(pt.body.as_bytes())?
+            assert pt_body.contains("⚡")
+
+            // Bulk-categorize and mark both transactions reviewed
+            let txs_resp = http.call(.Get, "/api/v1/transactions")
+            let txs = std.json.decode<TransactionsResponse>(std.text.from_utf8_slice(txs_resp.body.as_bytes())?)?
+            assert txs.transactions.len() == 2u64
+            let ids: Vec<i64> = [txs.transactions[0].id, txs.transactions[1].id]
+
+            let bulk = http.call(
+                .Post,
+                "/api/v1/transactions/bulk",
+                hdrs,
+                std.json.encode(BulkTransactionPatch {
+                    ids: move ids,
+                    category_id: .Some(created.id),
+                    needs_review: .Some(false),
+                }),
+            )
+            assert bulk.status == 200
+            let bulk_body = std.text.from_utf8_slice(bulk.body.as_bytes())?
+            assert bulk_body.contains("\"updated\":2")
+
+            // Verify transactions now expose the customized category emoji
+            let txs_after = http.call(.Get, "/api/v1/transactions")
+            let after_body = std.text.from_utf8_slice(txs_after.body.as_bytes())?
+            assert after_body.contains("\"category_icon\":\"⚡\"")
+
+            // Category summary reports accurate tx_count
+            let cats_after = http.call(.Get, "/api/v1/categories")
+            let cats_parsed = std.json.decode<CategoriesResponse>(std.text.from_utf8_slice(cats_after.body.as_bytes())?)?
+            let found_count: i64 = -1
+            for ci in 0u64..cats_parsed.categories.len() {
+                if cats_parsed.categories[ci].id == created.id {
+                    found_count = cats_parsed.categories[ci].tx_count
+                }
+            }
+            assert found_count == 2
+
+            // Manual transaction creation via POST /api/v1/transactions
+            let acct_id = txs.transactions[0].account_id
+            let manual = http.call(
+                .Post,
+                "/api/v1/transactions",
+                hdrs,
+                std.json.encode(TransactionCreate {
+                    account_id: acct_id,
+                    date: "2026-12-22",
+                    amount_cents: -9900,
+                    merchant_name: "Blue Bottle",
+                    category_id: .Some(created.id),
+                    notes: "Espresso beans",
+                }),
+            )
+            assert manual.status == 201
+            let manual_tx = std.json.decode<TransactionView>(std.text.from_utf8_slice(manual.body.as_bytes())?)?
+            assert manual_tx.merchant_name == "Blue Bottle"
+            assert manual_tx.amount_cents == -9900
+            assert manual_tx.category_icon == "⚡"
+
+            // Sort by largest absolute amount places -9900 first, then -2553, then -1883
+            let sorted_resp = http.call(.Get, "/api/v1/transactions?sort=amount_desc")
+            let sorted = std.json.decode<TransactionsResponse>(std.text.from_utf8_slice(sorted_resp.body.as_bytes())?)?
+            assert sorted.transactions.len() == 3u64
+            assert sorted.transactions[0].amount_cents == -9900
+            assert sorted.transactions[1].amount_cents == -2553
+            assert sorted.transactions[2].amount_cents == -1883
+        }
+        }
+    }
+}

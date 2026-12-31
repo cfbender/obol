@@ -336,3 +336,109 @@ test "ai settings validation save clear categorize and clean account labels" {
     assert !clean_acct.html.contains("Monarch Import")
     assert !clean_acct.html.contains("· Checking")
 }
+
+test "monarch date groups emoji picker bulk edit detail sheet and category settings" {
+    assert format_long_date("2026-12-21") == "December 21, 2026"
+    assert format_feed_usd(250000) == "+$2,500.00"
+    assert format_feed_usd(-429) == "$4.29"
+    assert format_feed_usd(0) == "$0.00"
+
+    let s = AppState {}
+    let _ = reduce_action(mut s, ActionInput { action: "init", path: "/transactions" })
+    let _ = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "categories",
+        ok: true,
+        payload: "{\"categories\":[{\"id\":1,\"group_name\":\"\",\"name\":\"Dining\",\"kind\":\"expense\",\"icon\":\"🍽️\",\"rollover_enabled\":false,\"is_hidden\":false},{\"id\":2,\"group_name\":\"\",\"name\":\"Transfer\",\"kind\":\"transfer\",\"icon\":\"🔁\",\"rollover_enabled\":false,\"is_hidden\":false}]}",
+    })
+    let tx_view = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "transactions",
+        ok: true,
+        payload: "{\"transactions\":[{\"id\":10,\"account_id\":1,\"account_name\":\"Schwab\",\"date\":\"2026-12-25\",\"amount_cents\":250000,\"merchant_name\":\"Charles Schwab\",\"raw_description\":\"SCHWAB\",\"category_id\":2,\"category_name\":\"Transfer\",\"category_icon\":\"🔁\",\"category_group\":\"\",\"category_kind\":\"transfer\",\"notes\":\"\",\"is_pending\":false,\"is_hidden\":false,\"needs_review\":false,\"import_source\":\"sync\",\"tags\":[],\"splits\":[]},{\"id\":11,\"account_id\":1,\"account_name\":\"Chase\",\"date\":\"2026-12-23\",\"amount_cents\":-429,\"merchant_name\":\"Red Bowl Asian Bistro\",\"raw_description\":\"RED BOWL\",\"category_id\":1,\"category_name\":\"Dining\",\"category_icon\":\"🍽️\",\"category_group\":\"\",\"category_kind\":\"expense\",\"notes\":\"\",\"is_pending\":false,\"is_hidden\":false,\"needs_review\":true,\"import_source\":\"sync\",\"tags\":[],\"splits\":[]}],\"total\":2,\"limit\":100,\"offset\":0}",
+    })
+    // Date group headers, transfer-excluded $0.00 day total, desktop summary card, and emoji icons render
+    assert tx_view.html.contains("December 25, 2026")
+    assert tx_view.html.contains("$0.00")
+    assert tx_view.html.contains("+$2,500.00")
+    assert tx_view.html.contains("December 23, 2026")
+    assert tx_view.html.contains("$4.29")
+    assert tx_view.html.contains("🍽️")
+    assert tx_view.html.contains("🔁")
+    assert tx_view.html.contains("tx-summary-card")
+    assert tx_view.html.contains("bottom-nav-pill")
+
+    // Tapping category emoji opens grouped quick picker and picking emits PATCH
+    let picker = reduce_action(mut s, ActionInput { action: "open_cat_picker", tx_id: 11 })
+    assert picker.html.contains("cat-picker-sheet")
+    assert picker.html.contains("cat-pick-group-head")
+    let picked = reduce_action(mut s, ActionInput { action: "pick_category", value: "2" })
+    assert picked.requests.len() == 1
+    assert picked.requests[0].method == "PATCH"
+    assert picked.requests[0].path == "/api/v1/transactions/11"
+
+    // Sorting passes sort param to /api/v1/transactions
+    let sorted = reduce_action(mut s, ActionInput { action: "set_sort", value: "amount_desc" })
+    assert sorted.requests.len() == 1
+    assert sorted.requests[0].path.contains("sort=amount_desc")
+
+    // View all merchant filter updates query and refetches transactions
+    let filt = reduce_action(mut s, ActionInput { action: "filter_by_merchant", value: "Red Bowl Asian Bistro" })
+    assert filt.requests.len() == 1
+    assert filt.requests[0].path.contains("q=Red+Bowl+Asian+Bistro")
+
+    // Add manual transaction modal emits POST /api/v1/transactions
+    let add_open = reduce_action(mut s, ActionInput { action: "open_add_tx" })
+    assert add_open.html.contains("add-tx-sheet")
+    let _ = reduce_action(mut s, ActionInput { action: "add_tx_account", value: "1" })
+    let _ = reduce_action(mut s, ActionInput { action: "add_tx_merchant", value: "Blue Bottle" })
+    let _ = reduce_action(mut s, ActionInput { action: "add_tx_amount", value: "-6.75" })
+    let _ = reduce_action(mut s, ActionInput { action: "add_tx_date", value: "2026-12-26" })
+    let added = reduce_action(mut s, ActionInput { action: "submit_add_tx" })
+    assert added.requests.len() == 1
+    assert added.requests[0].method == "POST"
+    assert added.requests[0].path == "/api/v1/transactions"
+    assert added.requests[0].body.contains("\"amount_cents\":-675")
+
+    // Bulk select mode emits POST /api/v1/transactions/bulk
+    let _ = reduce_action(mut s, ActionInput { action: "toggle_select_mode" })
+    let _ = reduce_action(mut s, ActionInput { action: "toggle_tx_select", tx_id: 10 })
+    let _ = reduce_action(mut s, ActionInput { action: "toggle_tx_select", tx_id: 11 })
+    let _ = reduce_action(mut s, ActionInput { action: "open_cat_picker", tx_id: -1 })
+    let bulk = reduce_action(mut s, ActionInput { action: "pick_category", value: "1" })
+    assert bulk.requests.len() == 1
+    assert bulk.requests[0].method == "POST"
+    assert bulk.requests[0].path == "/api/v1/transactions/bulk"
+
+    // One-tap rule creation from detail sheet
+    let rule_req = reduce_action(mut s, ActionInput { action: "create_rule_from_tx", tx_id: 11 })
+    assert rule_req.requests.len() == 1
+    assert rule_req.requests[0].method == "POST"
+    assert rule_req.requests[0].path == "/api/v1/rules"
+
+    // Settings category emoji customization emits PATCH /api/v1/categories/{id} and shows grouped sections
+    let _ = reduce_action(mut s, ActionInput { action: "navigate", path: "/settings" })
+    let pop = reduce_action(mut s, ActionInput { action: "open_cat_emoji_edit", tx_id: 1 })
+    assert pop.html.contains("cat-emoji-pop")
+    assert pop.html.contains("cat-settings-group")
+    let ic = reduce_action(mut s, ActionInput { action: "set_cat_icon", tx_id: 1, value: "🍜" })
+    assert ic.requests.len() == 1
+    assert ic.requests[0].method == "PATCH"
+    assert ic.requests[0].path == "/api/v1/categories/1"
+
+    // Plan view groups Income/Expenses, hides $0 unbudgeted rows until toggled, and shows Left to budget
+    let _ = reduce_action(mut s, ActionInput { action: "navigate", path: "/plan" })
+    let bud = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "budgets",
+        ok: true,
+        payload: "{\"month\":\"2026-12\",\"total_planned_cents\":100000,\"total_rollover_cents\":0,\"total_available_cents\":100000,\"total_actual_cents\":40000,\"total_remaining_cents\":60000,\"items\":[{\"category_id\":1,\"category_name\":\"Dining\",\"category_icon\":\"🍽️\",\"group_name\":\"Food\",\"kind\":\"expense\",\"rollover_enabled\":false,\"planned_cents\":100000,\"rollover_cents\":0,\"available_cents\":100000,\"actual_cents\":40000,\"remaining_cents\":60000},{\"category_id\":3,\"category_name\":\"Travel\",\"category_icon\":\"✈️\",\"group_name\":\"\",\"kind\":\"expense\",\"rollover_enabled\":false,\"planned_cents\":0,\"rollover_cents\":0,\"available_cents\":0,\"actual_cents\":0,\"remaining_cents\":0}]}",
+    })
+    assert bud.html.contains("budget-group-row")
+    assert bud.html.contains("rem-pill pos")
+    assert bud.html.contains("Show 1 unbudgeted")
+    assert bud.html.contains("left-to-budget-bar")
+    assert !bud.html.contains("Travel")
+    let shown = reduce_action(mut s, ActionInput { action: "toggle_show_unbudgeted" })
+    assert shown.html.contains("Travel")
+}

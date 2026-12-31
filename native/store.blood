@@ -31,8 +31,26 @@ pub struct CategorySummary {
     pub group_name: str,
     pub name: str,
     pub kind: str,
+    pub icon: str = "",
+    pub tx_count: i64 = 0,
     pub rollover_enabled: bool,
     pub is_hidden: bool,
+}
+
+@derive(std.Json)
+pub struct CategoryCreate {
+    pub name: str = "",
+    pub kind: str = "expense",
+    pub icon: str = "",
+    pub group_name: str = "",
+}
+
+@derive(std.Json)
+pub struct CategoryPatch {
+    pub name: Option<str> = .None,
+    pub icon: Option<str> = .None,
+    pub kind: Option<str> = .None,
+    pub is_hidden: Option<bool> = .None,
 }
 
 @derive(std.Json)
@@ -60,6 +78,7 @@ pub struct TransactionView {
     pub raw_description: str,
     pub category_id: i64,
     pub category_name: str,
+    pub category_icon: str = "",
     pub category_group: str,
     pub category_kind: str,
     pub notes: str,
@@ -72,12 +91,35 @@ pub struct TransactionView {
 }
 
 @derive(std.Json)
+pub struct TransactionCreate {
+    pub account_id: i64 = 0,
+    pub date: str = "",
+    pub amount_cents: i64 = 0,
+    pub merchant_name: str = "",
+    pub category_id: Option<i64> = .None,
+    pub notes: str = "",
+}
+
+@derive(std.Json)
 pub struct TransactionPatch {
     pub category_id: Option<i64> = .None,
     pub merchant_name: Option<str> = .None,
     pub notes: Option<str> = .None,
     pub needs_review: Option<bool> = .None,
     pub is_hidden: Option<bool> = .None,
+}
+
+@derive(std.Json)
+pub struct BulkTransactionPatch {
+    pub ids: Vec<i64> = [],
+    pub category_id: Option<i64> = .None,
+    pub needs_review: Option<bool> = .None,
+    pub is_hidden: Option<bool> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct BulkPatchReport {
+    pub updated: i64,
 }
 
 @derive(std.Json)
@@ -106,6 +148,7 @@ pub struct TxFilter {
     pub from_date: str = "",
     pub to_date: str = "",
     pub search: str = "",
+    pub sort: str = "date_desc",
     pub needs_review: Option<bool> = .None,
     pub include_hidden: bool = false,
     pub limit: i64 = 100,
@@ -212,22 +255,335 @@ pub fn list_accounts(mut db: bsqlite.Database) -> AccountsResponse needs { std.s
     }
 }
 
+/// Returns a Monarch-style default emoji icon for a category name and kind.
+pub fn default_category_icon(name: str, kind: str) -> str {
+    let lo = std.text.ascii_lower_str(name.trim())
+    if lo.is_empty() || lo == "uncategorized" { return "❓" }
+
+    // Transfers & Investments
+    if lo.contains("credit card") || lo.contains("cc payment") { return "💳" }
+    if lo.contains("balance adjust") { return "⚖️" }
+    if lo == "buy" { return "➡️" }
+    if lo == "sell" { return "⬅️" }
+    if lo.contains("transfer") || kind == "transfer" { return "🔁" }
+
+    // Taxes & Business Labor (checked before Income so Income Tax & Employee Wages resolve accurately)
+    if lo.contains("tax") && !lo.contains("taxi") { return "🏛️" }
+    if lo.contains("employee") || lo.contains("contract labor") || lo.contains("contractor") { return "💼" }
+
+    // Income
+    if lo.contains("paycheck") || lo.contains("payroll") || lo.contains("salary") || lo.contains("wage") { return "💵" }
+    if lo.contains("dividend") || lo.contains("capital gain") { return "📈" }
+    if lo.contains("interest") { return "💸" }
+    if lo.contains("income") || kind == "income" { return "💰" }
+
+    // Food & Dining
+    if lo.contains("alcohol") || lo.contains("wine") || lo.contains("beer") || lo.contains("liquor") { return "🍷" }
+    if lo.contains("grocer") || lo.contains("supermarket") || lo.contains("market") { return "🍏" }
+    if lo.contains("coffee") || lo.contains("cafe") || lo.contains("tea") { return "☕" }
+    if lo.contains("restaurant") || lo.contains("dining") || lo.contains("bar") || lo.contains("food") || lo.contains("bistro") || lo.contains("fast food") || lo.contains("takeout") { return "🍽️" }
+
+    // Auto & Transport
+    if lo.contains("gas") && lo.contains("electric") { return "⚡" }
+    if lo.contains("gas") || lo.contains("fuel") || lo.contains("charging") || lo.contains("supercharg") { return "⛽" }
+    if lo.contains("auto payment") || lo.contains("car payment") { return "🚗" }
+    if lo.contains("maintenance") || lo.contains("repair") || lo.contains("mechanic") { return "🔧" }
+    if lo.contains("parking") || lo.contains("toll") { return "🅿️" }
+    if lo.contains("public transport") || lo.contains("transit") || lo.contains("train") || lo.contains("subway") || lo.contains("bus") { return "🚃" }
+    if lo.contains("taxi") || lo.contains("uber") || lo.contains("lyft") || lo.contains("ride") { return "🚕" }
+    if lo.contains("auto") || lo.contains("car") || lo.contains("transport") { return "🚗" }
+
+    // Housing & Utilities
+    if lo.contains("mortgage") || lo.contains("rent") || lo.contains("housing") { return "🏠" }
+    if lo.contains("home improvement") || lo.contains("hardware") { return "🔨" }
+    if lo.contains("garbage") || lo.contains("trash") { return "🗑️" }
+    if lo.contains("water") { return "💧" }
+    if lo.contains("electric") || lo.contains("utility") || lo.contains("utilities") || lo.contains("power") { return "⚡" }
+    if lo.contains("internet") || lo.contains("cable") || lo.contains("fiber") || lo.contains("wifi") { return "🌐" }
+    if lo.contains("phone") || lo.contains("mobile") || lo.contains("wireless") { return "📱" }
+
+    // Lifestyle, Hobbies & Shopping
+    if lo.contains("travel") || lo.contains("vacation") || lo.contains("flight") || lo.contains("hotel") || lo.contains("airline") { return "🏝️" }
+    if lo.contains("gaming") || lo.contains("game") || lo.contains("hobb") || lo.contains("photo") || lo.contains("camera") { return "📷" }
+    if lo.contains("entertainment") || lo.contains("movie") || lo.contains("concert") || lo.contains("recreation") || lo.contains("streaming") { return "🎥" }
+    if lo.contains("skin") || lo.contains("beauty") || lo.contains("salon") || lo.contains("spa") || lo.contains("nail") || lo.contains("hair") { return "💅" }
+    if lo.contains("personal") || lo.contains("groom") { return "👑" }
+    if lo.contains("pet") || lo.contains("vet") || lo.contains("dog") || lo.contains("cat") { return "🐶" }
+    if lo.contains("fun") { return "😜" }
+    if lo.contains("cloth") || lo.contains("apparel") || lo.contains("shoe") || lo.contains("fashion") { return "👕" }
+    if lo.contains("furniture") || lo.contains("houseware") || lo.contains("household") || lo.contains("home") { return "🪑" }
+    if lo.contains("electronic") || lo.contains("software") || lo.contains("tech") || lo.contains("computer") || lo.contains("cloud") || lo.contains("subscription") { return "🖥️" }
+    if lo.contains("shop") || lo.contains("retail") || lo.contains("amazon") { return "🛍️" }
+
+    // Gifts, Family, Health, Financial, Business
+    if lo.contains("charity") || lo.contains("donat") { return "🎗️" }
+    if lo.contains("gift") { return "🎁" }
+    if lo.contains("child care") || lo.contains("daycare") || lo.contains("baby") { return "👶" }
+    if lo.contains("child") || lo.contains("kid") || lo.contains("sport") { return "⚽" }
+    if lo.contains("student") || lo.contains("tuition") { return "🎓" }
+    if lo.contains("book") { return "📚" }
+    if lo.contains("education") || lo.contains("school") { return "🏫" }
+    if lo.contains("dentist") || lo.contains("dental") { return "🦷" }
+    if lo.contains("medical") || lo.contains("doctor") || lo.contains("pharmacy") || lo.contains("health") || lo.contains("hospital") { return "💊" }
+    if lo.contains("fitness") || lo.contains("gym") || lo.contains("workout") { return "💪" }
+    if lo.contains("loan") { return "💰" }
+    if lo.contains("legal") || lo.contains("accountant") { return "🗄️" }
+    if lo.contains("fee") || lo.contains("bank") { return "🏦" }
+    if lo.contains("atm") || lo.contains("cash") { return "🏧" }
+    if lo.contains("insurance") { return "☂️" }
+    if lo.contains("check") { return "💸" }
+    if lo.contains("advertis") || lo.contains("marketing") { return "📣" }
+    if lo.contains("office") { return "📎" }
+    if lo.contains("shipping") || lo.contains("postage") || lo.contains("mail") { return "📦" }
+    if lo.contains("misc") || lo.contains("other") { return "💲" }
+
+    "🏷️"
+}
+
+pub fn resolve_category_icon(raw_icon: str, name: str, kind: str) -> str {
+    let trimmed = raw_icon.trim()
+    if !trimmed.is_empty() { return trimmed }
+    default_category_icon(name, kind)
+}
+
 pub fn list_categories(mut db: bsqlite.Database) -> CategoriesResponse needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let rows = db.query(
-        "SELECT id, group_name, name, kind, rollover_enabled, is_hidden FROM categories ORDER BY kind ASC, group_name ASC, sort_order ASC, name ASC",
+        r#"
+        SELECT
+            c.id,
+            c.group_name,
+            c.name,
+            c.kind,
+            COALESCE(c.icon, ''),
+            c.rollover_enabled,
+            c.is_hidden,
+            COALESCE(tc.cnt, 0)
+        FROM categories c
+        LEFT JOIN (
+            SELECT category_id, COUNT(*) AS cnt
+            FROM transactions
+            WHERE is_hidden = 0 AND category_id IS NOT NULL
+            GROUP BY category_id
+        ) tc ON tc.category_id = c.id
+        ORDER BY c.kind ASC, c.group_name ASC, c.sort_order ASC, c.name ASC
+        "#,
     )?
     let out: Vec<CategorySummary> = []
     for r in 0..rows.len() {
+        let name = cell_str(rows, r, 2)?
+        let kind = cell_str(rows, r, 3)?
+        let icon = resolve_category_icon(cell_str(rows, r, 4)?, name, kind)
         out.push(CategorySummary {
             id: cell_i64(rows, r, 0)?,
             group_name: cell_str(rows, r, 1)?,
-            name: cell_str(rows, r, 2)?,
-            kind: cell_str(rows, r, 3)?,
-            rollover_enabled: cell_i64(rows, r, 4)? != 0,
-            is_hidden: cell_i64(rows, r, 5)? != 0,
+            name: move name,
+            kind: move kind,
+            icon: move icon,
+            tx_count: cell_i64(rows, r, 7)?,
+            rollover_enabled: cell_i64(rows, r, 5)? != 0,
+            is_hidden: cell_i64(rows, r, 6)? != 0,
         })
     }
     CategoriesResponse { categories: move out }
+}
+
+pub fn create_category(mut db: bsqlite.Database, input: CategoryCreate) -> CategorySummary
+    needs { std.sys.Fs } fails { StoreWriteError } {
+    let name = input.name.trim()
+    if name.is_empty() || name.len() > 80 {
+        fail StoreWriteError.Invalid("category name must be 1 to 80 characters")
+    }
+    let kind = input.kind.trim()
+    if kind != "expense" && kind != "income" && kind != "transfer" {
+        fail StoreWriteError.Invalid("kind must be expense, income, or transfer")
+    }
+    let icon_in = input.icon.trim()
+    if icon_in.len() > 32 {
+        fail StoreWriteError.Invalid("icon must be 32 bytes or fewer")
+    }
+    let icon = if icon_in.is_empty() { default_category_icon(name, kind) } else { move icon_in }
+    let gname = input.group_name.trim()
+
+    let existing = (try db.query_params(
+        "SELECT id FROM categories WHERE LOWER(name) = LOWER(?) LIMIT 1",
+        [bsqlite.OwnedVal.text(name)],
+    )).ok() ?? fail StoreWriteError.Db
+    if !existing.is_empty() {
+        fail StoreWriteError.Invalid("category already exists")
+    }
+
+    let ins = try db.exec_params(
+        "INSERT INTO categories (group_name, name, kind, icon) VALUES (?, ?, ?, ?)",
+        [
+            bsqlite.OwnedVal.text(gname),
+            bsqlite.OwnedVal.text(name),
+            bsqlite.OwnedVal.text(kind),
+            bsqlite.OwnedVal.text(icon),
+        ],
+    )
+    if ins.is_err() { fail StoreWriteError.Db }
+    let cid = db.last_insert_rowid()
+    CategorySummary {
+        id: cid,
+        group_name: move gname,
+        name: move name,
+        kind: move kind,
+        icon: move icon,
+        rollover_enabled: false,
+        is_hidden: false,
+    }
+}
+
+pub fn patch_category(mut db: bsqlite.Database, cat_id: i64, patch: CategoryPatch) -> CategorySummary
+    needs { std.sys.Fs } fails { StoreWriteError } {
+    let cur = (try db.query_params(
+        "SELECT group_name, name, kind, COALESCE(icon, ''), rollover_enabled, is_hidden FROM categories WHERE id = ? LIMIT 1",
+        [bsqlite.OwnedVal.Int(cat_id)],
+    )).ok() ?? fail StoreWriteError.Db
+    if cur.is_empty() { fail StoreWriteError.NotFound }
+
+    let gname = (try cell_str(cur, 0, 0)).ok() ?? ""
+    let name = (try cell_str(cur, 0, 1)).ok() ?? ""
+    let kind = (try cell_str(cur, 0, 2)).ok() ?? "expense"
+    let icon = (try cell_str(cur, 0, 3)).ok() ?? ""
+    let roll = ((try cell_i64(cur, 0, 4)).ok() ?? 0) != 0
+    let hidden = ((try cell_i64(cur, 0, 5)).ok() ?? 0) != 0
+
+    if patch.name is .Some(n_raw) {
+        let trimmed = n_raw.trim()
+        if trimmed.is_empty() || trimmed.len() > 80 {
+            fail StoreWriteError.Invalid("category name must be 1 to 80 characters")
+        }
+        name = move trimmed
+    }
+    if patch.kind is .Some(k_raw) {
+        let trimmed = k_raw.trim()
+        if trimmed != "expense" && trimmed != "income" && trimmed != "transfer" {
+            fail StoreWriteError.Invalid("kind must be expense, income, or transfer")
+        }
+        kind = move trimmed
+    }
+    if patch.icon is .Some(ic_raw) {
+        let trimmed = ic_raw.trim()
+        if trimmed.len() > 32 {
+            fail StoreWriteError.Invalid("icon must be 32 bytes or fewer")
+        }
+        icon = move trimmed
+    }
+    if patch.is_hidden is .Some(h) {
+        hidden = h
+    }
+
+    let upd = try db.exec_params(
+        "UPDATE categories SET name = ?, kind = ?, icon = ?, is_hidden = ? WHERE id = ?",
+        [
+            bsqlite.OwnedVal.text(name),
+            bsqlite.OwnedVal.text(kind),
+            bsqlite.OwnedVal.text(icon),
+            bsqlite.OwnedVal.Int(if hidden { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(cat_id),
+        ],
+    )
+    if upd.is_err() { fail StoreWriteError.Invalid("could not update category (duplicate name?)") }
+
+    let resolved_icon = resolve_category_icon(icon, name, kind)
+    CategorySummary {
+        id: cat_id,
+        group_name: move gname,
+        name: move name,
+        kind: move kind,
+        icon: move resolved_icon,
+        rollover_enabled: roll,
+        is_hidden: hidden,
+    }
+}
+
+pub fn create_transaction(mut db: bsqlite.Database, input: TransactionCreate, now_s: i64) -> TransactionView
+    needs { std.sys.Fs } fails { StoreWriteError } {
+    if input.account_id <= 0 {
+        fail StoreWriteError.Invalid("choose an account")
+    }
+    let acc = (try db.query_params("SELECT id FROM accounts WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.Int(input.account_id)])).ok()
+        ?? fail StoreWriteError.Db
+    if acc.is_empty() {
+        fail StoreWriteError.Invalid("account not found")
+    }
+    let norm_date = (try normalize_date(input.date)).ok()
+        ?? fail StoreWriteError.Invalid("enter a valid date (YYYY-MM-DD)")
+    let merchant = input.merchant_name.trim()
+    if merchant.is_empty() || merchant.len() > 200 {
+        fail StoreWriteError.Invalid("merchant name must be 1 to 200 characters")
+    }
+    if input.amount_cents == 0 {
+        fail StoreWriteError.Invalid("amount must be non-zero")
+    }
+    let cat_val = match input.category_id {
+        .Some(cid) => {
+            if cid <= 0 {
+                bsqlite.OwnedVal.Null
+            } else {
+                let c = (try db.query_params("SELECT id FROM categories WHERE id = ? LIMIT 1", [bsqlite.OwnedVal.Int(cid)])).ok()
+                    ?? fail StoreWriteError.Db
+                if c.is_empty() { fail StoreWriteError.Invalid("category not found") }
+                bsqlite.OwnedVal.Int(cid)
+            }
+        }
+        .None => bsqlite.OwnedVal.Null
+    }
+    let cat_locked: i64 = match input.category_id {
+        .Some(cid) => if cid > 0 { 1 } else { 0 }
+        .None => 0
+    }
+    let notes = input.notes.trim()
+    let ins = try db.exec_params(
+        "INSERT INTO transactions (account_id, external_id, date, amount_cents, merchant_name, raw_description, category_id, category_locked, notes, is_pending, is_hidden, needs_review, import_source, created_at, updated_at) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 'manual', ?, ?)",
+        [
+            bsqlite.OwnedVal.Int(input.account_id),
+            bsqlite.OwnedVal.text(norm_date),
+            bsqlite.OwnedVal.Int(input.amount_cents),
+            bsqlite.OwnedVal.text(merchant),
+            bsqlite.OwnedVal.text(merchant),
+            move cat_val,
+            bsqlite.OwnedVal.Int(cat_locked),
+            bsqlite.OwnedVal.text(notes),
+            bsqlite.OwnedVal.Int(now_s),
+            bsqlite.OwnedVal.Int(now_s),
+        ],
+    )
+    if ins.is_err() { fail StoreWriteError.Db }
+    let tx_id = db.last_insert_rowid()
+    let got = (try get_transaction(mut db, tx_id)).ok() ?? fail StoreWriteError.Db
+    let .Some(tx) = move got else { fail StoreWriteError.Db }
+    move tx
+}
+
+pub fn bulk_patch_transactions(mut db: bsqlite.Database, input: BulkTransactionPatch, now_s: i64) -> BulkPatchReport
+    needs { std.sys.Fs } fails { StoreWriteError } {
+    if input.ids.is_empty() {
+        fail StoreWriteError.Invalid("select at least one transaction")
+    }
+    if input.ids.len() > 500u64 {
+        fail StoreWriteError.Invalid("cannot bulk edit more than 500 transactions at once")
+    }
+    let updated: i64 = 0
+    for tx_id in input.ids {
+        let one = try patch_transaction(
+            mut db,
+            tx_id,
+            TransactionPatch {
+                category_id: input.category_id,
+                needs_review: input.needs_review,
+                is_hidden: input.is_hidden,
+            },
+            now_s,
+        )
+        match one {
+            .Ok(_) => updated = updated + 1
+            .Err(.NotFound) => {}
+            .Err(err) => fail err
+        }
+    }
+    BulkPatchReport { updated }
 }
 
 priv fn load_tags_for_tx(mut db: bsqlite.Database, tx_id: i64) -> Vec<str> needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
@@ -265,6 +621,11 @@ priv fn tx_from_row(mut db: bsqlite.Database, rows: bsqlite.RowSet, r: u64) -> T
     let tx_id = cell_i64(rows, r, 0)?
     let tags = load_tags_for_tx(mut db, tx_id)?
     let splits = load_splits_for_tx(mut db, tx_id)?
+    let cat_id = cell_i64(rows, r, 7)?
+    let cat_name = cell_str(rows, r, 8)?
+    let cat_kind = cell_str(rows, r, 10)?
+    let raw_icon = cell_str(rows, r, 16)?
+    let cat_icon = if cat_id > 0 { resolve_category_icon(raw_icon, cat_name, cat_kind) } else { "❓" }
     TransactionView {
         id: tx_id,
         account_id: cell_i64(rows, r, 1)?,
@@ -273,10 +634,11 @@ priv fn tx_from_row(mut db: bsqlite.Database, rows: bsqlite.RowSet, r: u64) -> T
         amount_cents: cell_i64(rows, r, 4)?,
         merchant_name: cell_str(rows, r, 5)?,
         raw_description: cell_str(rows, r, 6)?,
-        category_id: cell_i64(rows, r, 7)?,
-        category_name: cell_str(rows, r, 8)?,
+        category_id: cat_id,
+        category_name: move cat_name,
+        category_icon: move cat_icon,
         category_group: cell_str(rows, r, 9)?,
-        category_kind: cell_str(rows, r, 10)?,
+        category_kind: move cat_kind,
         notes: cell_str(rows, r, 11)?,
         is_pending: cell_i64(rows, r, 12)? != 0,
         is_hidden: cell_i64(rows, r, 13)? != 0,
@@ -306,7 +668,8 @@ pub fn get_transaction(mut db: bsqlite.Database, tx_id: i64) -> Option<Transacti
             t.is_pending,
             t.is_hidden,
             t.needs_review,
-            t.import_source
+            t.import_source,
+            COALESCE(c.icon, '')
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN categories c ON c.id = t.category_id
@@ -494,13 +857,23 @@ pub fn list_transactions(mut db: bsqlite.Database, filter: TxFilter) -> Transact
             t.is_pending,
             t.is_hidden,
             t.needs_review,
-            t.import_source
+            t.import_source,
+            COALESCE(c.icon, '')
         FROM transactions t
         JOIN accounts a ON a.id = t.account_id
         LEFT JOIN categories c ON c.id = t.category_id
         "#
+    let order_sql = if filter.sort == "date_asc" {
+        " ORDER BY t.date ASC, t.id ASC LIMIT ? OFFSET ?"
+    } else if filter.sort == "amount_desc" {
+        " ORDER BY ABS(t.amount_cents) DESC, t.date DESC, t.id DESC LIMIT ? OFFSET ?"
+    } else if filter.sort == "amount_asc" {
+        " ORDER BY ABS(t.amount_cents) ASC, t.date DESC, t.id DESC LIMIT ? OFFSET ?"
+    } else {
+        " ORDER BY t.date DESC, t.id DESC LIMIT ? OFFSET ?"
+    }
     query_sql.push(where_sql)
-    query_sql.push(" ORDER BY t.date DESC, t.id DESC LIMIT ? OFFSET ?")
+    query_sql.push(order_sql)
 
     let rows = db.query_params(query_sql, page_params.view_of())?
     let txs: Vec<TransactionView> = []

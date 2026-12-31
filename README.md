@@ -68,9 +68,11 @@ docker compose -f deploy/compose.yaml up -d
 - `GET /`, `/accounts`, `/transactions`, `/plan`, `/settings`, `/favicon.svg`, `/assets/*` (Blood Wasm dashboard)
 - `GET /healthz`
 - `GET /api/v1/accounts`
-- `GET /api/v1/categories`
-- `GET /api/v1/transactions` (`account_id`, `category_id`, `from`, `to`, `q`, `needs_review`, `include_hidden`, `limit`, `offset`)
+- `GET /api/v1/categories`, `POST /api/v1/categories`, `PATCH /api/v1/categories/{id}` (category emoji icons and custom categories; mutations require `X-Obol-Client: web`)
+- `GET /api/v1/transactions` (`account_id`, `category_id`, `from`, `to`, `q`, `needs_review`, `include_hidden`, `sort`, `limit`, `offset`)
+- `POST /api/v1/transactions` (`account_id`, `date`, `amount_cents`, `merchant_name`, `category_id`, `notes`; requires `X-Obol-Client: web`)
 - `PATCH /api/v1/transactions/{id}` (`category_id`, `merchant_name`, `notes`, `needs_review`, `is_hidden`; requires `X-Obol-Client: web`)
+- `POST /api/v1/transactions/bulk` (`ids`, `category_id`, `needs_review`, `is_hidden`; requires `X-Obol-Client: web`)
 - `PUT /api/v1/transactions/{id}/splits` (`splits: [{ category_id, amount_cents, notes }]`, sum validated against parent; requires `X-Obol-Client: web`)
 - `GET /api/v1/net-worth` (`from`, `to`, forward-filled per account)
 - `GET /api/v1/cashflow` (`from`, `to`, excluding hidden rows and transfer categories)

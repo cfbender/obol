@@ -136,6 +136,36 @@ priv fn month_abbrev(mm: str) -> str {
     }
 }
 
+priv fn month_full(mm: str) -> str {
+    match mm {
+        "01" => "January", "02" => "February", "03" => "March", "04" => "April",
+        "05" => "May", "06" => "June", "07" => "July", "08" => "August",
+        "09" => "September", "10" => "October", "11" => "November", "12" => "December",
+        _ => mm.clone()
+    }
+}
+
+/// Formats "YYYY-MM-DD" as "December 21, 2026" for Monarch-style date group headers.
+pub fn format_long_date(iso: str) -> str {
+    let parts = iso.split("-")
+    if parts.len() != 3 { return iso.clone() }
+    let day = (try std.num.parse_u64(parts[2])).ok() ?? 0u64
+    let out = month_full(parts[1])
+    out.push(" ")
+    if day > 0u64 { std.text.push_u64(mut out, day) } else { out.push(parts[2]) }
+    out.push(", ")
+    out.push(parts[0])
+    out
+}
+
+/// Formats a transaction feed amount in Monarch's scannable style:
+/// inflows get explicit "+$2,500.00", outflows show "$4.29", zero shows "$0.00".
+pub fn format_feed_usd(cents: i64) -> str {
+    if cents > 0 { "+${format_usd(cents)}" }
+    else if cents < 0 { format_usd(-cents) }
+    else { "$0.00" }
+}
+
 /// Formats "YYYY-MM-DD" as "Nov 5" (or returns raw string if non-standard).
 pub fn format_short_date(iso: str) -> str {
     let parts = iso.split("-")

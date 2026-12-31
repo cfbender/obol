@@ -31,6 +31,8 @@ pub struct CategorySummary {
     pub group_name: str = "",
     pub name: str = "",
     pub kind: str = "",
+    pub icon: str = "",
+    pub tx_count: i64 = 0,
     pub rollover_enabled: bool = false,
     pub is_hidden: bool = false,
 }
@@ -60,6 +62,7 @@ pub struct TransactionView {
     pub raw_description: str = "",
     pub category_id: i64 = 0,
     pub category_name: str = "",
+    pub category_icon: str = "",
     pub category_group: str = "",
     pub category_kind: str = "",
     pub notes: str = "",
@@ -316,6 +319,7 @@ pub struct BudgetCategoryView {
     pub category_id: i64 = 0,
     pub group_name: str = "",
     pub category_name: str = "",
+    pub category_icon: str = "",
     pub kind: str = "",
     pub rollover_enabled: bool = false,
     pub planned_cents: i64 = 0,
@@ -441,6 +445,63 @@ pub struct HoldingDraft {
     pub error: str = "",
 }
 
+@derive(std.Json)
+pub struct CategoryCreatePayload {
+    pub name: str = "",
+    pub kind: str = "expense",
+    pub icon: str = "",
+}
+
+@derive(std.Json)
+pub struct CategoryPatchPayload {
+    pub icon: Option<str> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct PatchHiddenPayload {
+    pub is_hidden: bool,
+}
+
+@derive(std.Json)
+pub struct BulkPatchPayload {
+    pub ids: Vec<i64> = [],
+    pub category_id: Option<i64> = .None,
+    pub needs_review: Option<bool> = .None,
+    pub is_hidden: Option<bool> = .None,
+}
+
+@derive(Copy, std.Json)
+pub struct BulkPatchReportView {
+    pub updated: i64 = 0,
+}
+
+@derive(std.Json)
+pub struct TxCreatePayload {
+    pub account_id: i64 = 0,
+    pub date: str = "",
+    pub amount_cents: i64 = 0,
+    pub merchant_name: str = "",
+    pub category_id: Option<i64> = .None,
+    pub notes: str = "",
+}
+
+pub struct TxCreateDraft {
+    pub account_id: i64 = 0,
+    pub date: str = "",
+    pub merchant_name: str = "",
+    pub amount_text: str = "",
+    pub category_id: i64 = 0,
+    pub notes: str = "",
+    pub error: str = "",
+}
+
+pub struct CategoryDraft {
+    pub name: str = "",
+    pub kind: str = "expense",
+    pub icon: str = "",
+    pub error: str = "",
+}
+
 pub struct RuleDraft {
     pub priority_text: str = "50",
     pub match_merchant: str = "",
@@ -480,6 +541,17 @@ pub struct AppState {
     pub filter_account_id: i64 = 0,
     pub filter_category_id: i64 = 0,
     pub filter_review_only: bool = false,
+    pub filter_sort: str = "date_desc",
+    pub filters_open: bool = false,
+    pub show_unbudgeted: bool = false,
+    pub add_tx_open: bool = false,
+    pub add_tx_draft: TxCreateDraft = TxCreateDraft {},
+    pub select_mode: bool = false,
+    pub selected_tx_ids: Vec<i64> = [],
+    pub cat_picker_tx_id: i64 = 0,
+    pub cat_picker_search: str = "",
+    pub cat_draft: CategoryDraft = CategoryDraft {},
+    pub editing_cat_id: i64 = 0,
     pub editor: Option<EditorDraft> = .None,
     pub flash: str = "",
     pub flash_error: bool = false,
@@ -584,6 +656,10 @@ pub fn transactions_query_path(s: AppState) -> str {
     if !q.is_empty() {
         out.push("&q=")
         out.push(url_encode_query(q))
+    }
+    if !s.filter_sort.is_empty() && s.filter_sort != "date_desc" {
+        out.push("&sort=")
+        out.push(url_encode_query(s.filter_sort))
     }
     out
 }
@@ -936,12 +1012,54 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
             f.requests.push(HttpCommand { kind: "cashflow", method: "GET", path: "/api/v1/cashflow" })
             f.requests.push(HttpCommand { kind: "review", method: "GET", path: "/api/v1/transactions?needs_review=true&limit=25" })
         }
+    } else if a.kind == "tx_create" {
+        s.add_tx_open = false
+        s.add_tx_draft = TxCreateDraft {}
+        s.flash = "Transaction added"
+        s.flash_error = false
+        queue_initial_fetches(s, mut f)
+    } else if a.kind == "cat_create" {
+        s.cat_draft = CategoryDraft {}
+        s.flash = "Category created"
+        s.flash_error = false
+        f.requests.push(HttpCommand { kind: "categories", method: "GET", path: "/api/v1/categories" })
+        let b_path = if s.budget_month.is_empty() { "/api/v1/budgets" } else { "/api/v1/budgets?month=${s.budget_month}" }
+        f.requests.push(HttpCommand { kind: "budgets", method: "GET", path: move b_path })
+    } else if a.kind == "cat_patch" {
+        s.editing_cat_id = 0
+        s.flash = "Category icon updated"
+        s.flash_error = false
+        f.requests.push(HttpCommand { kind: "categories", method: "GET", path: "/api/v1/categories" })
+        queue_tx_fetch(s, mut f)
+        f.requests.push(HttpCommand { kind: "review", method: "GET", path: "/api/v1/transactions?needs_review=true&limit=25" })
+        let b_path = if s.budget_month.is_empty() { "/api/v1/budgets" } else { "/api/v1/budgets?month=${s.budget_month}" }
+        f.requests.push(HttpCommand { kind: "budgets", method: "GET", path: move b_path })
+    } else if a.kind == "tx_bulk" {
+        s.select_mode = false
+        s.selected_tx_ids = []
+        s.cat_picker_tx_id = 0
+        s.cat_picker_search = ""
+        if (try std.json.decode<BulkPatchReportView>(a.payload)).ok() is .Some(rep) {
+            s.flash = "Updated ${rep.updated} transactions"
+        } else {
+            s.flash = "Transactions updated"
+        }
+        s.flash_error = false
+        queue_tx_fetch(s, mut f)
+        f.requests.push(HttpCommand { kind: "cashflow", method: "GET", path: "/api/v1/cashflow" })
+        f.requests.push(HttpCommand { kind: "review", method: "GET", path: "/api/v1/transactions?needs_review=true&limit=25" })
+        let b_path = if s.budget_month.is_empty() { "/api/v1/budgets" } else { "/api/v1/budgets?month=${s.budget_month}" }
+        f.requests.push(HttpCommand { kind: "budgets", method: "GET", path: move b_path })
+        f.requests.push(HttpCommand { kind: "ai_settings", method: "GET", path: "/api/v1/ai/settings" })
     } else if a.kind == "patch_tx" || a.kind == "put_splits" {
         if (try std.json.decode<TransactionView>(a.payload)).ok() is .Some(updated) {
             replace_tx_in_list(mut s.transactions.transactions, updated)
             sync_review_queue(mut s.review_queue, updated)
-            if s.filter_review_only && !updated.needs_review {
+            if (s.filter_review_only && !updated.needs_review) || updated.is_hidden {
                 queue_tx_fetch(s, mut f)
+            }
+            if updated.is_hidden {
+                s.editor = .None
             }
             if a.kind == "put_splits" {
                 s.flash = if updated.splits.is_empty() { "Splits cleared" } else { "Splits saved" }
@@ -961,6 +1079,7 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
             }
             s.flash_error = false
             f.requests.push(HttpCommand { kind: "cashflow", method: "GET", path: "/api/v1/cashflow" })
+            f.requests.push(HttpCommand { kind: "ai_settings", method: "GET", path: "/api/v1/ai/settings" })
         }
     }
 }
@@ -978,13 +1097,31 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
         let next = normalize_route(a.path)
         s.route = next.clone()
         s.editor = .None
+        s.add_tx_open = false
+        s.cat_picker_tx_id = 0
+        s.cat_picker_search = ""
+        s.editing_cat_id = 0
+        s.select_mode = false
+        s.selected_tx_ids = []
         s.flash = ""
         f.push_url = move next
     } else if a.action == "set_palette" {
         s.palette = normalize_palette(a.value)
         f.palette = s.palette.clone()
     } else if a.action == "escape" {
-        s.editor = .None
+        if s.cat_picker_tx_id != 0 {
+            s.cat_picker_tx_id = 0
+            s.cat_picker_search = ""
+        } else if s.add_tx_open {
+            s.add_tx_open = false
+        } else if s.editor is .Some(_) {
+            s.editor = .None
+        } else if s.editing_cat_id != 0 {
+            s.editing_cat_id = 0
+        } else if s.select_mode {
+            s.select_mode = false
+            s.selected_tx_ids = []
+        }
     } else if a.action == "retry_load" {
         let queued = false
         if !s.accounts_error.is_empty() {
@@ -1370,6 +1507,234 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
     } else if a.action == "toggle_review_only" {
         s.filter_review_only = !s.filter_review_only
         queue_tx_fetch(s, mut f)
+    } else if a.action == "toggle_filters" {
+        s.filters_open = !s.filters_open
+    } else if a.action == "set_sort" {
+        if a.value == "date_desc" || a.value == "date_asc" || a.value == "amount_desc" || a.value == "amount_asc" {
+            s.filter_sort = a.value.clone()
+            queue_tx_fetch(s, mut f)
+        }
+    } else if a.action == "filter_by_merchant" {
+        s.filter_search = a.value.clone()
+        s.editor = .None
+        queue_tx_fetch(s, mut f)
+    } else if a.action == "toggle_show_unbudgeted" {
+        s.show_unbudgeted = !s.show_unbudgeted
+    } else if a.action == "open_add_tx" {
+        s.add_tx_open = true
+        s.editor = .None
+        s.add_tx_draft.error = ""
+        if s.add_tx_draft.account_id <= 0 && !s.accounts.accounts.is_empty() {
+            s.add_tx_draft.account_id = s.accounts.accounts[0].id
+        }
+        if s.add_tx_draft.date.is_empty() {
+            if !s.recurring.as_of.is_empty() {
+                s.add_tx_draft.date = s.recurring.as_of.clone()
+            } else if !s.transactions.transactions.is_empty() {
+                s.add_tx_draft.date = s.transactions.transactions[0].date.clone()
+            }
+        }
+    } else if a.action == "close_add_tx" {
+        s.add_tx_open = false
+    } else if a.action == "add_tx_account" {
+        s.add_tx_draft.account_id = (try std.num.parse_i64(a.value)).ok() ?? 0
+    } else if a.action == "add_tx_date" {
+        s.add_tx_draft.date = a.value.clone()
+    } else if a.action == "add_tx_merchant" {
+        s.add_tx_draft.merchant_name = a.value.clone()
+    } else if a.action == "add_tx_amount" {
+        s.add_tx_draft.amount_text = a.value.clone()
+    } else if a.action == "add_tx_category" {
+        s.add_tx_draft.category_id = (try std.num.parse_i64(a.value)).ok() ?? 0
+    } else if a.action == "add_tx_notes" {
+        s.add_tx_draft.notes = a.value.clone()
+    } else if a.action == "submit_add_tx" {
+        let merch = s.add_tx_draft.merchant_name.trim()
+        let dt = s.add_tx_draft.date.trim()
+        if s.add_tx_draft.account_id <= 0 {
+            s.add_tx_draft.error = "Choose an account"
+        } else if merch.is_empty() {
+            s.add_tx_draft.error = "Enter a merchant name"
+        } else if dt.len() != 10 {
+            s.add_tx_draft.error = "Enter a date as YYYY-MM-DD"
+        } else if parse_dollars_cents(s.add_tx_draft.amount_text) is .Some(cents) && cents != 0 {
+            s.add_tx_draft.error = ""
+            let cat_opt: Option<i64> = if s.add_tx_draft.category_id > 0 { .Some(s.add_tx_draft.category_id) } else { .None }
+            f.requests.push(HttpCommand {
+                kind: "tx_create",
+                method: "POST",
+                path: "/api/v1/transactions",
+                body: std.json.encode(TxCreatePayload {
+                    account_id: s.add_tx_draft.account_id,
+                    date: move dt,
+                    amount_cents: cents,
+                    merchant_name: move merch,
+                    category_id: cat_opt,
+                    notes: s.add_tx_draft.notes.trim(),
+                }),
+            })
+        } else {
+            s.add_tx_draft.error = "Enter a non-zero dollar amount (negative for expenses)"
+        }
+    } else if a.action == "open_cat_picker" {
+        s.cat_picker_tx_id = a.tx_id
+        s.cat_picker_search = ""
+    } else if a.action == "close_cat_picker" {
+        s.cat_picker_tx_id = 0
+        s.cat_picker_search = ""
+    } else if a.action == "cat_picker_search" {
+        s.cat_picker_search = a.value.clone()
+    } else if a.action == "pick_category" {
+        let cid = (try std.num.parse_i64(a.value)).ok() ?? 0
+        if s.cat_picker_tx_id == -1 {
+            if !s.selected_tx_ids.is_empty() {
+                f.requests.push(HttpCommand {
+                    kind: "tx_bulk",
+                    method: "POST",
+                    path: "/api/v1/transactions/bulk",
+                    body: std.json.encode(BulkPatchPayload {
+                        ids: s.selected_tx_ids.clone(),
+                        category_id: .Some(cid),
+                    }),
+                })
+            }
+            s.cat_picker_tx_id = 0
+            s.cat_picker_search = ""
+        } else if s.cat_picker_tx_id > 0 {
+            let tid = s.cat_picker_tx_id
+            s.cat_picker_tx_id = 0
+            s.cat_picker_search = ""
+            f.requests.push(HttpCommand {
+                kind: "patch_tx",
+                method: "PATCH",
+                path: "/api/v1/transactions/$tid",
+                body: std.json.encode(PatchCategoryPayload { category_id: cid }),
+                tx_id: tid,
+            })
+        }
+    } else if a.action == "toggle_select_mode" {
+        s.select_mode = !s.select_mode
+        s.selected_tx_ids = []
+        s.editor = .None
+        s.cat_picker_tx_id = 0
+        s.cat_picker_search = ""
+    } else if a.action == "toggle_tx_select" {
+        let next_sel: Vec<i64> = []
+        let found = false
+        for id in s.selected_tx_ids {
+            if id == a.tx_id {
+                found = true
+            } else {
+                next_sel.push(id)
+            }
+        }
+        if !found && a.tx_id > 0 {
+            next_sel.push(a.tx_id)
+        }
+        s.selected_tx_ids = move next_sel
+    } else if a.action == "select_all_visible" {
+        if s.selected_tx_ids.len() == s.transactions.transactions.len() {
+            s.selected_tx_ids = []
+        } else {
+            let all: Vec<i64> = []
+            for t in s.transactions.transactions {
+                all.push(t.id)
+            }
+            s.selected_tx_ids = move all
+        }
+    } else if a.action == "bulk_mark_reviewed" {
+        if !s.selected_tx_ids.is_empty() {
+            f.requests.push(HttpCommand {
+                kind: "tx_bulk",
+                method: "POST",
+                path: "/api/v1/transactions/bulk",
+                body: std.json.encode(BulkPatchPayload {
+                    ids: s.selected_tx_ids.clone(),
+                    needs_review: .Some(false),
+                }),
+            })
+        }
+    } else if a.action == "bulk_hide_txs" {
+        if !s.selected_tx_ids.is_empty() {
+            f.requests.push(HttpCommand {
+                kind: "tx_bulk",
+                method: "POST",
+                path: "/api/v1/transactions/bulk",
+                body: std.json.encode(BulkPatchPayload {
+                    ids: s.selected_tx_ids.clone(),
+                    is_hidden: .Some(true),
+                }),
+            })
+        }
+    } else if a.action == "toggle_tx_hidden" {
+        f.requests.push(HttpCommand {
+            kind: "patch_tx",
+            method: "PATCH",
+            path: "/api/v1/transactions/${a.tx_id}",
+            body: std.json.encode(PatchHiddenPayload { is_hidden: a.flag }),
+            tx_id: a.tx_id,
+        })
+    } else if a.action == "create_rule_from_tx" {
+        for t in s.transactions.transactions {
+            if t.id == a.tx_id {
+                let match_str = if !t.raw_description.trim().is_empty() { t.raw_description.trim() } else { t.merchant_name.trim() }
+                let cat_opt: Option<i64> = if t.category_id > 0 { .Some(t.category_id) } else { .None }
+                f.requests.push(HttpCommand {
+                    kind: "rule_create",
+                    method: "POST",
+                    path: "/api/v1/rules",
+                    body: std.json.encode(RuleCreatePayload {
+                        priority: 50,
+                        enabled: true,
+                        match_merchant_contains: move match_str,
+                        match_account_id: .None,
+                        set_merchant_name: t.merchant_name.clone(),
+                        set_category_id: cat_opt,
+                        stop_on_match: true,
+                    }),
+                })
+                break
+            }
+        }
+    } else if a.action == "cat_draft_name" {
+        s.cat_draft.name = a.value.clone()
+    } else if a.action == "cat_draft_kind" {
+        s.cat_draft.kind = a.value.clone()
+    } else if a.action == "cat_draft_icon" {
+        s.cat_draft.icon = a.value.clone()
+    } else if a.action == "create_category" {
+        let cname = s.cat_draft.name.trim()
+        if cname.is_empty() {
+            s.cat_draft.error = "Enter a category name"
+        } else {
+            s.cat_draft.error = ""
+            f.requests.push(HttpCommand {
+                kind: "cat_create",
+                method: "POST",
+                path: "/api/v1/categories",
+                body: std.json.encode(CategoryCreatePayload {
+                    name: move cname,
+                    kind: if s.cat_draft.kind.is_empty() { "expense" } else { s.cat_draft.kind.clone() },
+                    icon: s.cat_draft.icon.trim(),
+                }),
+            })
+        }
+    } else if a.action == "open_cat_emoji_edit" {
+        if s.editing_cat_id == a.tx_id {
+            s.editing_cat_id = 0
+        } else {
+            s.editing_cat_id = a.tx_id
+        }
+    } else if a.action == "set_cat_icon" {
+        let ic = a.value.trim()
+        if a.tx_id > 0 && !ic.is_empty() {
+            f.requests.push(HttpCommand {
+                kind: "cat_patch",
+                method: "PATCH",
+                path: "/api/v1/categories/${a.tx_id}",
+                body: std.json.encode(CategoryPatchPayload { icon: .Some(move ic) }),
+            })
+        }
     } else if a.action == "clear_filters" {
         s.filter_search = ""
         s.filter_account_id = 0

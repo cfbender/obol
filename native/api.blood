@@ -126,6 +126,7 @@ pub fn route_get(mut db: bsqlite.Database, path: str, query: str) -> http.Respon
             from_date: q.lookup("from") ?? "",
             to_date: q.lookup("to") ?? "",
             search: q.lookup("q") ?? "",
+            sort: q.lookup("sort") ?? "date_desc",
             needs_review: parse_opt_bool(q, "needs_review"),
             include_hidden: parse_opt_bool(q, "include_hidden") ?? false,
             limit: parse_opt_i64(q, "limit") ?? 100,
@@ -273,6 +274,10 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
         b.add(.Get, "/api/v1/ai/settings", 39)?
         b.add(.Put, "/api/v1/ai/settings", 40)?
         b.add(.Post, "/api/v1/ai/categorize", 41)?
+        b.add(.Post, "/api/v1/categories", 42)?
+        b.add(.Patch, "/api/v1/categories/{id}", 43)?
+        b.add(.Post, "/api/v1/transactions/bulk", 44)?
+        b.add(.Post, "/api/v1/transactions", 45)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -609,6 +614,58 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
             ) {
                 .Ok(rep) => http.Response.json(200, rep)
                 .Err(msg) => http.Response.json(502, ApiError { error: move msg })
+            }
+        }
+        if route_id == 42u32 {
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<CategoryCreate>(raw_body)
+            let .Ok(inp) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid category json" })
+            }
+            let created = try create_category(mut db, inp)
+            return match move created {
+                .Ok(c) => http.Response.json(201, c)
+                .Err(err) => write_error_response(move err)
+            }
+        }
+        if route_id == 43u32 {
+            let id_str = req.param(0) ?? ""
+            let .Some(cat_id) = (try std.num.parse_i64(id_str)).ok() else {
+                return http.Response.json(400, ApiError { error: "invalid category id" })
+            }
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<CategoryPatch>(raw_body)
+            let .Ok(patch) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid category patch json" })
+            }
+            let updated = try patch_category(mut db, cat_id, patch)
+            return match move updated {
+                .Ok(c) => http.Response.json(200, c)
+                .Err(err) => write_error_response(move err)
+            }
+        }
+        if route_id == 44u32 {
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<BulkTransactionPatch>(raw_body)
+            let .Ok(inp) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid bulk patch json" })
+            }
+            let rep = try bulk_patch_transactions(mut db, inp, now_s)
+            return match move rep {
+                .Ok(v) => http.Response.json(200, v)
+                .Err(err) => write_error_response(move err)
+            }
+        }
+        if route_id == 45u32 {
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<TransactionCreate>(raw_body)
+            let .Ok(inp) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid transaction json" })
+            }
+            let created = try create_transaction(mut db, inp, now_s)
+            return match move created {
+                .Ok(v) => http.Response.json(201, v)
+                .Err(err) => write_error_response(move err)
             }
         }
 
