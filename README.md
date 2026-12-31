@@ -39,7 +39,7 @@ blood build obol.main --release -o obol
   --sync-interval-hours 12
 ```
 
-Open `http://127.0.0.1:8080/` for the Blood-to-Wasm ledger (Ledger, Accounts & holdings, Transactions, Plan, and Settings with Appearance, Monarch/PayPal CSV import, SimpleFIN sync, OpenRouter AI categorization, and auto-categorization rules). You can also enter and save an OpenRouter API key directly on `/settings` (stored `0600` alongside `obol.db`), or pass `OBOL_OPENROUTER_API_KEY` / `OBOL_OPENROUTER_KEY_FILE`.
+Open `http://127.0.0.1:8080/` for the Blood-to-Wasm web app (Dashboard, Accounts & holdings, Transactions, Plan, and Settings with Appearance, Monarch/PayPal CSV import, SimpleFIN sync, OpenRouter AI categorization, and auto-categorization rules). You can also enter and save an OpenRouter API key directly on `/settings` (stored `0600` alongside `obol.db`), or pass `OBOL_OPENROUTER_API_KEY` / `OBOL_OPENROUTER_KEY_FILE`.
 
 For per-account Monarch balance exports where credit card or loan debt is listed as a positive number:
 
