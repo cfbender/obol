@@ -238,6 +238,29 @@ priv fn serve_static_asset(static_dir: str, path: str) -> http.Response needs { 
         .with_header("Cache-Control", "no-store")
 }
 
+@derive(Copy)
+pub struct SyncJob {
+    pub run_id: i64,
+    pub days: i64,
+}
+
+pub shareable service SyncQueue default SyncQueue.None {
+    fn is_enabled() -> bool
+    fn enqueue(run_id: i64, days: i64) -> bool
+}
+
+pub layer SyncQueue.None: SyncQueue {
+    fn is_enabled() -> bool { false }
+    fn enqueue(_run_id: i64, _days: i64) -> bool { false }
+}
+
+pub layer SyncQueue.Live(jobs: std.sync.Channel<SyncJob>): SyncQueue {
+    fn is_enabled() -> bool { true }
+    fn enqueue(run_id: i64, days: i64) -> bool {
+        jobs.try_send(SyncJob { run_id, days }).is_ok()
+    }
+}
+
 pub struct ServerConfig {
     pub db_path: str,
     pub allowed_origin: str,
@@ -247,7 +270,31 @@ pub struct ServerConfig {
     pub openrouter_env_key: str = "",
 }
 
-pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+priv fn enqueue_sync_job(
+    mut db: bsqlite.Database,
+    days: i64,
+    now_s: i64,
+) -> Result<SyncReport, str> needs { std.sys.Fs, SyncQueue } {
+    let running = (try has_running_sync(mut db)).ok() ?? false
+    if running {
+        return .Ok(SyncReport { status: "running" })
+    }
+    let run_id = match try start_sync_run(mut db, "simplefin", now_s) {
+        .Ok(id) => id
+        .Err(_) => return .Err("failed to create sync run record")
+    }
+    let lookback = if days < 1 { 30 } else if days > 365 { 365 } else { days }
+    if !SyncQueue.enqueue(run_id, lookback) {
+        match try record_sync_failure_for_run(mut db, "simplefin", "background sync queue is busy", now_s, now_s, run_id) {
+            .Ok(_) => {}
+            .Err(_) => {}
+        }
+        return .Err("background sync queue is busy; try again shortly")
+    }
+    .Ok(SyncReport { status: "running" })
+}
+
+pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock, SyncQueue } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         b.add(.Get, "/", 10)?
         b.add(.Get, "/accounts", 11)?
@@ -327,14 +374,11 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
             return http.Response.json(403, ApiError { error: "missing X-Obol-Client header" })
         }
 
-        let opened = try bsqlite.Database.open_rw(cfg.db_path)
+        let opened = open_db_with_retry(cfg.db_path, 2000)
         let .Ok(db) = move opened else {
             return http.Response.json(500, ApiError { error: "database unavailable" })
         }
         defer db.close()
-        if (try configure_db(mut db)).is_err() {
-            return http.Response.json(500, ApiError { error: "database configuration failed" })
-        }
 
         let now_s = std.sys.Clock.wall().ns / 1000000000
         let route_id = req.route_id()
@@ -389,6 +433,12 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
                 if (try std.json.decode<SyncRunRequest>(raw_body)) is .Ok(r) { r.days } else { 30 }
             } else {
                 30
+            }
+            if SyncQueue.is_enabled() {
+                return match enqueue_sync_job(mut db, days, now_s) {
+                    .Ok(rep) => http.Response.json(202, rep)
+                    .Err(msg) => http.Response.json(503, ApiError { error: move msg })
+                }
             }
             return match sync_simplefin_from_file(mut db, sf_path, days, now_s, "", false) {
                 .Ok(rep) => {
@@ -741,6 +791,16 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
                 })
             }
             let days = if inp.days < 1 { 60 } else if inp.days > 365 { 365 } else { inp.days }
+            if SyncQueue.is_enabled() {
+                return match enqueue_sync_job(mut db, days, now_s) {
+                    .Ok(rep) => http.Response.json(200, SimpleFinConnectResponse {
+                        connected: true,
+                        source: "saved",
+                        sync: .Some(move rep),
+                    })
+                    .Err(msg) => http.Response.json(503, ApiError { error: "Connected SimpleFIN, but could not start sync: $msg" })
+                }
+            }
             return match sync_simplefin_from_file(mut db, out_path, days, now_s, "", false) {
                 .Ok(rep) => {
                     let ai_opt: Option<AiSettingsResponse> = try get_ai_settings(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key)
@@ -822,42 +882,131 @@ pub fn parse_ipv4(text: str) -> Option<u32> {
     .Some(((a << 24u64) | (b << 16u64) | (c << 8u64) | d).to_u32())
 }
 
-priv fn periodic_sync_loop(
-    interval_hours: u64,
-    stop: std.sync.Channel<bool>,
-    cfg: ServerConfig,
-) needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
-    let interval_ns = interval_hours * 3600u64 * 1000000000u64
-    while stop.recv_timeout(interval_ns) is .Err(.Timeout) {
-        let (sf_path, _) = resolve_simplefin_url_file(cfg.db_path, cfg.simplefin_url_file)
-        if sf_path.is_empty() {
-            continue
+priv fn open_db_with_retry(path: str, max_wait_ms: i64) -> Result<bsqlite.Database, bsqlite.Error>
+    needs { std.sys.Fs, std.sys.Clock } {
+    let deadline_ns = std.sys.Clock.wall().ns + max_wait_ms * 1000000
+    loop {
+        match try open_db_conn(path) {
+            .Ok(db) => return .Ok(move db)
+            .Err(e) => {
+                if !(e is .Busy) || std.sys.Clock.wall().ns >= deadline_ns {
+                    return .Err(move e)
+                }
+            }
         }
-        let now_s = std.sys.Clock.wall().ns / 1000000000
-        let opened = try open_db(cfg.db_path, now_s)
-        let .Ok(db) = move opened else { continue }
-        defer db.close()
-        match sync_simplefin_from_file(mut db, sf_path, 30, now_s, "", false) {
-            .Ok(rep) => {
-                std.sys.Stdio.eprintln("SimpleFIN scheduled sync (${rep.status}): accounts=${rep.accounts_seen} added=${rep.tx_added} updated=${rep.tx_updated}")
-                let ai_opt: Option<AiSettingsResponse> = try get_ai_settings(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key)
-                if ai_opt is .Some(ai) {
-                    if ai.auto_categorize_sync && ai.has_api_key && ai.uncategorized_count > 0 {
-                        match categorize_transactions_with_jev(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key, 100, now_s, "", "", false) {
-                            .Ok(airep) => {
-                                std.sys.Stdio.eprintln("AI categorization (${airep.model}): categorized=${airep.categorized}/${airep.evaluated}")
-                            }
-                            .Err(emsg) => {
-                                std.sys.Stdio.eprintln("AI categorization skipped: $emsg")
+    }
+}
+
+priv fn run_background_sync_job(
+    job: SyncJob,
+    cfg: ServerConfig,
+    label: str,
+) needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let (sf_path, _) = resolve_simplefin_url_file(cfg.db_path, cfg.simplefin_url_file)
+    let started_s = std.sys.Clock.wall().ns / 1000000000
+
+    if sf_path.is_empty() {
+        if job.run_id > 0 {
+            match open_db_with_retry(cfg.db_path, 2000) {
+                .Ok(db) => {
+                    defer db.close()
+                    match try record_sync_failure_for_run(mut db, "simplefin", "SimpleFIN is not connected", started_s, started_s, job.run_id) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                }
+                .Err(e) => std.sys.Stdio.eprintln("SimpleFIN $label sync could not open db: ${bsqlite.error_text(e)}")
+            }
+        }
+        return
+    }
+
+    let run_id = if job.run_id > 0 {
+        job.run_id
+    } else {
+        match open_db_with_retry(cfg.db_path, 2000) {
+            .Ok(db) => {
+                defer db.close()
+                (try start_sync_run(mut db, "simplefin", started_s)).ok() ?? 0
+            }
+            .Err(e) => {
+                std.sys.Stdio.eprintln("SimpleFIN $label sync could not open db to start run: ${bsqlite.error_text(e)}")
+                return
+            }
+        }
+    }
+
+    // Perform network I/O without holding any SQLite connection open.
+    let fetched = fetch_simplefin_batch_from_file(sf_path, job.days, started_s, "", false)
+    let finished_s = std.sys.Clock.wall().ns / 1000000000
+
+    let db = match open_db_with_retry(cfg.db_path, 5000) {
+        .Ok(d) => move d
+        .Err(e) => {
+            std.sys.Stdio.eprintln("SimpleFIN $label sync could not open db to save result: ${bsqlite.error_text(e)}")
+            return
+        }
+    }
+    defer db.close()
+
+    match move fetched {
+        .Ok(batch) => {
+            let rec: Option<SyncReport> = try reconcile_batch_for_run(mut db, batch, started_s, finished_s, run_id)
+            match move rec {
+                .Some(rep) => {
+                    std.sys.Stdio.eprintln("SimpleFIN $label sync (${rep.status}): accounts=${rep.accounts_seen} added=${rep.tx_added} updated=${rep.tx_updated}")
+                    let ai_opt: Option<AiSettingsResponse> = try get_ai_settings(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key)
+                    if ai_opt is .Some(ai) {
+                        if ai.auto_categorize_sync && ai.has_api_key && ai.uncategorized_count > 0 {
+                            match categorize_transactions_with_jev(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key, 100, finished_s, "", "", false) {
+                                .Ok(airep) => {
+                                    std.sys.Stdio.eprintln("AI categorization (${airep.model}): categorized=${airep.categorized}/${airep.evaluated}")
+                                }
+                                .Err(emsg) => {
+                                    std.sys.Stdio.eprintln("AI categorization skipped: $emsg")
+                                }
                             }
                         }
                     }
                 }
-            }
-            .Err(msg) => {
-                std.sys.Stdio.eprintln("SimpleFIN scheduled sync failed: $msg")
+                .None => {
+                    let msg = "failed to write reconciled SimpleFIN batch to SQLite"
+                    match try record_sync_failure_for_run(mut db, "simplefin", msg, started_s, finished_s, run_id) {
+                        .Ok(_) => {}
+                        .Err(_) => {}
+                    }
+                    std.sys.Stdio.eprintln("SimpleFIN $label sync failed: $msg")
+                }
             }
         }
+        .Err(msg) => {
+            match try record_sync_failure_for_run(mut db, "simplefin", msg, started_s, finished_s, run_id) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            std.sys.Stdio.eprintln("SimpleFIN $label sync failed: $msg")
+        }
+    }
+}
+
+priv fn sync_worker_loop(
+    interval_hours: u64,
+    jobs: std.sync.Channel<SyncJob>,
+    cfg: ServerConfig,
+) needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    if interval_hours > 0u64 {
+        let interval_ns = interval_hours * 3600u64 * 1000000000u64
+        loop {
+            match jobs.recv_timeout(interval_ns) {
+                .Ok(job) => run_background_sync_job(job, cfg, "manual")
+                .Err(.Timeout) => run_background_sync_job(SyncJob { run_id: 0, days: 30 }, cfg, "scheduled")
+                .Err(_) => break
+            }
+        }
+        return
+    }
+    while (try jobs.recv()).ok() is .Some(job) {
+        run_background_sync_job(job, cfg, "manual")
     }
 }
 
@@ -874,7 +1023,13 @@ pub fn run_server(
     let now_s = std.sys.Clock.wall().ns / 1000000000
     let init_res = try open_db(cfg_in.db_path, now_s)
     match move init_res {
-        .Ok(db) => db.close()
+        .Ok(db) => {
+            match try cleanup_stale_running_syncs(mut db, now_s) {
+                .Ok(_) => {}
+                .Err(_) => {}
+            }
+            db.close()
+        }
         .Err(_) => {
             std.sys.Stdio.eprintln("Failed to open or migrate database: ${cfg_in.db_path}")
             return 1
@@ -882,14 +1037,8 @@ pub fn run_server(
     }
     let allowed = if !cfg_in.allowed_origin.is_empty() { cfg_in.allowed_origin.clone() } else { "http://$host:$port" }
     std.sys.Stdio.write_out("obol listening on http://$host:$port (db: ${cfg_in.db_path}, static: ${cfg_in.static_dir})\n")?
-
-    let cfg = ServerConfig {
-        db_path: cfg_in.db_path.clone(),
-        allowed_origin: move allowed,
-        static_dir: cfg_in.static_dir.clone(),
-        simplefin_url_file: cfg_in.simplefin_url_file.clone(),
-        openrouter_key_file: cfg_in.openrouter_key_file.clone(),
-        openrouter_env_key: cfg_in.openrouter_env_key.clone(),
+    if sync_interval_hours > 0u64 {
+        std.sys.Stdio.write_out("SimpleFIN background sync enabled every ${sync_interval_hours}h\n")?
     }
 
     let serve_opts = http.ServeOptions {
@@ -901,12 +1050,20 @@ pub fn run_server(
         },
     }
 
-    if sync_interval_hours > 0u64 {
-        std.sys.Stdio.write_out("SimpleFIN background sync enabled every ${sync_interval_hours}h\n")?
-        let stop = std.sync.Channel.new<bool>(1)
-        let exit_code = scope {
-            let task = fork { periodic_sync_loop(sync_interval_hours, stop, cfg_in) }
-            let code = provide { ObolApp(cfg) } {
+    let jobs = std.sync.Channel.new<SyncJob>(8)
+    let cfg = ServerConfig {
+        db_path: cfg_in.db_path.clone(),
+        allowed_origin: move allowed,
+        static_dir: cfg_in.static_dir.clone(),
+        simplefin_url_file: cfg_in.simplefin_url_file.clone(),
+        openrouter_key_file: cfg_in.openrouter_key_file.clone(),
+        openrouter_env_key: cfg_in.openrouter_env_key.clone(),
+    }
+
+    let exit_code = scope {
+        let task = fork { sync_worker_loop(sync_interval_hours, jobs, cfg_in) }
+        let code = provide { SyncQueue.Live(jobs) } {
+            provide { ObolApp(cfg) } {
                 let served: Option<()> = try http.serve_with(
                     port,
                     serve_opts,
@@ -914,29 +1071,17 @@ pub fn run_server(
                 )
                 match served {
                     .Some(_) => 0u8
-                    .None => 1u8
+                    .None => {
+                        std.sys.Stdio.eprintln("HTTP server stopped with error")
+                        1u8
+                    }
                 }
             }
-            stop.close()
-            std.tasks.Task.join_ok(move task)
-            code
         }
-        std.sync.Channel.release(move stop)
-        return exit_code
+        jobs.close()
+        std.tasks.Task.join_ok(move task)
+        code
     }
-
-    provide { ObolApp(cfg) } {
-        let served: Option<()> = try http.serve_with(
-            port,
-            serve_opts,
-            |_ms: u64| -> http.TickAction { http.TickAction.Continue },
-        )
-        match served {
-            .Some(_) => 0
-            .None => {
-                std.sys.Stdio.eprintln("HTTP server stopped with error")
-                1
-            }
-        }
-    }
+    std.sync.Channel.release(move jobs)
+    exit_code
 }

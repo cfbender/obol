@@ -121,6 +121,7 @@ pub struct SyncRunSummary {
 pub struct SyncStatusResponse {
     pub simplefin_configured: bool,
     pub simplefin_source: str = "",
+    pub sync_in_progress: bool = false,
     pub institutions: Vec<InstitutionStatus>,
     pub recent_runs: Vec<SyncRunSummary>,
 }
@@ -629,6 +630,18 @@ pub fn apply_rules(mut db: bsqlite.Database, now_s: i64) -> i64
 /// transactions, pairs internal transfers, executes enabled rules, and logs a sync_runs row.
 pub fn reconcile_batch(mut db: bsqlite.Database, batch: SyncBatch, now_s: i64) -> SyncReport
     needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    reconcile_batch_for_run(mut db, batch, now_s, now_s, 0)?
+}
+
+/// Applies one normalized SyncBatch and updates `run_id` in `sync_runs` (or inserts a new row when `run_id == 0`).
+pub fn reconcile_batch_for_run(
+    mut db: bsqlite.Database,
+    batch: SyncBatch,
+    now_s: i64,
+    finished_at: i64,
+    run_id: i64,
+) -> SyncReport
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let report = SyncReport { errors: batch.errors.clone() }
     let _ = db.exec("BEGIN IMMEDIATE")?
     errdefer { let _ = try db.exec("ROLLBACK") }
@@ -833,27 +846,85 @@ pub fn reconcile_batch(mut db: bsqlite.Database, batch: SyncBatch, now_s: i64) -
         if i > 0 { joined_err.push("; ") }
         joined_err.push(report.errors[i])
     }
-    let _ = db.exec_params(
-        "INSERT INTO sync_runs (provider, started_at, finished_at, status, accounts_seen, tx_added, tx_updated, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-        [
-            bsqlite.OwnedVal.text(batch.provider),
-            bsqlite.OwnedVal.Int(now_s),
-            bsqlite.OwnedVal.Int(now_s),
-            bsqlite.OwnedVal.text(report.status),
-            bsqlite.OwnedVal.Int(report.accounts_seen),
-            bsqlite.OwnedVal.Int(report.tx_added),
-            bsqlite.OwnedVal.Int(report.tx_updated),
-            opt_text(joined_err),
-        ],
-    )?
+    let end_ts = if finished_at >= now_s { finished_at } else { now_s }
+    if run_id > 0 {
+        let _ = db.exec_params(
+            "UPDATE sync_runs SET finished_at = ?, status = ?, accounts_seen = ?, tx_added = ?, tx_updated = ?, error_message = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.Int(end_ts),
+                bsqlite.OwnedVal.text(report.status),
+                bsqlite.OwnedVal.Int(report.accounts_seen),
+                bsqlite.OwnedVal.Int(report.tx_added),
+                bsqlite.OwnedVal.Int(report.tx_updated),
+                opt_text(joined_err),
+                bsqlite.OwnedVal.Int(run_id),
+            ],
+        )?
+    } else {
+        let _ = db.exec_params(
+            "INSERT INTO sync_runs (provider, started_at, finished_at, status, accounts_seen, tx_added, tx_updated, error_message) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                bsqlite.OwnedVal.text(batch.provider),
+                bsqlite.OwnedVal.Int(now_s),
+                bsqlite.OwnedVal.Int(end_ts),
+                bsqlite.OwnedVal.text(report.status),
+                bsqlite.OwnedVal.Int(report.accounts_seen),
+                bsqlite.OwnedVal.Int(report.tx_added),
+                bsqlite.OwnedVal.Int(report.tx_updated),
+                opt_text(joined_err),
+            ],
+        )?
+    }
 
     let _ = db.exec("COMMIT")?
     move report
 }
 
+pub fn has_running_sync(mut db: bsqlite.Database) -> bool
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let rows = db.query("SELECT id FROM sync_runs WHERE status = 'running' LIMIT 1")?
+    !rows.is_empty()
+}
+
+pub fn start_sync_run(mut db: bsqlite.Database, provider: str, started_at: i64) -> i64
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "INSERT INTO sync_runs (provider, started_at, status, accounts_seen, tx_added, tx_updated) VALUES (?, ?, 'running', 0, 0, 0)",
+        [
+            bsqlite.OwnedVal.text(provider),
+            bsqlite.OwnedVal.Int(started_at),
+        ],
+    )?
+    db.last_insert_rowid()
+}
+
+pub fn cleanup_stale_running_syncs(mut db: bsqlite.Database, now_s: i64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
+    let _ = db.exec_params(
+        "UPDATE sync_runs SET status = 'error', finished_at = ?, error_message = 'interrupted by server restart' WHERE status = 'running'",
+        [bsqlite.OwnedVal.Int(now_s)],
+    )?
+}
+
 pub fn record_sync_failure(mut db: bsqlite.Database, provider: str, message: str, started_at: i64, finished_at: i64)
     needs { std.sys.Fs } fails { bsqlite.Error } {
+    record_sync_failure_for_run(mut db, provider, message, started_at, finished_at, 0)?
+}
+
+pub fn record_sync_failure_for_run(mut db: bsqlite.Database, provider: str, message: str, started_at: i64, finished_at: i64, run_id: i64)
+    needs { std.sys.Fs } fails { bsqlite.Error } {
     let end_ts = if finished_at >= started_at { finished_at } else { started_at }
+    if run_id > 0 {
+        let _ = db.exec_params(
+            "UPDATE sync_runs SET finished_at = ?, status = 'error', error_message = ? WHERE id = ?",
+            [
+                bsqlite.OwnedVal.Int(end_ts),
+                bsqlite.OwnedVal.text(message),
+                bsqlite.OwnedVal.Int(run_id),
+            ],
+        )?
+        return
+    }
     let _ = db.exec_params(
         "INSERT INTO sync_runs (provider, started_at, finished_at, status, accounts_seen, tx_added, tx_updated, error_message) VALUES (?, ?, ?, 'error', 0, 0, 0, ?)",
         [
@@ -1025,14 +1096,17 @@ pub fn get_sync_status(
         LIMIT 15
         "#,
     )?
+    let sync_in_progress = false
     let recent_runs: Vec<SyncRunSummary> = []
     for r in 0..r_rows.len() {
+        let st = cell_str(r_rows, r, 4)?
+        if st == "running" { sync_in_progress = true }
         recent_runs.push(SyncRunSummary {
             id: cell_i64(r_rows, r, 0)?,
             provider: cell_str(r_rows, r, 1)?,
             started_at: cell_i64(r_rows, r, 2)?,
             finished_at: cell_i64(r_rows, r, 3)?,
-            status: cell_str(r_rows, r, 4)?,
+            status: move st,
             accounts_seen: cell_i64(r_rows, r, 5)?,
             tx_added: cell_i64(r_rows, r, 6)?,
             tx_updated: cell_i64(r_rows, r, 7)?,
@@ -1043,6 +1117,7 @@ pub fn get_sync_status(
     SyncStatusResponse {
         simplefin_configured,
         simplefin_source: simplefin_source.clone(),
+        sync_in_progress,
         institutions: move institutions,
         recent_runs: move recent_runs,
     }

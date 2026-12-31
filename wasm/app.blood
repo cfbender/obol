@@ -139,6 +139,7 @@ pub struct FrameOutput {
     pub html: str = "",
     pub push_url: str = "",
     pub palette: str = "",
+    pub poll_ms: i64 = 0,
     pub requests: Vec<HttpCommand> = [],
 }
 
@@ -200,6 +201,7 @@ pub struct SyncRunView {
 pub struct SyncStatusView {
     pub simplefin_configured: bool = false,
     pub simplefin_source: str = "",
+    pub sync_in_progress: bool = false,
     pub institutions: Vec<InstitutionStatusView> = [],
     pub recent_runs: Vec<SyncRunView> = [],
 }
@@ -959,8 +961,34 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
         s.loaded = true
     } else if a.kind == "sync_status" {
         if (try std.json.decode<SyncStatusView>(a.payload)).ok() is .Some(v) {
+            let was_syncing = s.syncing
+            let now_syncing = v.sync_in_progress
             s.sync_status = move v
             s.sync_error = ""
+            s.syncing = now_syncing
+            if was_syncing && !now_syncing {
+                if !s.sync_status.recent_runs.is_empty() {
+                    let latest = s.sync_status.recent_runs[0]
+                    if latest.status == "error" {
+                        s.flash = if latest.error_message.is_empty() { "Bank sync failed" } else { latest.error_message.clone() }
+                        s.flash_error = true
+                    } else {
+                        s.flash = "Sync complete: ${latest.tx_added} added, ${latest.tx_updated} updated"
+                        s.flash_error = false
+                    }
+                } else {
+                    s.flash = "Sync complete"
+                    s.flash_error = false
+                }
+                f.requests.push(HttpCommand { kind: "accounts", method: "GET", path: "/api/v1/accounts" })
+                f.requests.push(HttpCommand { kind: "net_worth", method: "GET", path: "/api/v1/net-worth" })
+                f.requests.push(HttpCommand { kind: "cashflow", method: "GET", path: "/api/v1/cashflow" })
+                f.requests.push(HttpCommand { kind: "review", method: "GET", path: "/api/v1/transactions?needs_review=true&limit=25" })
+                let b_path = if s.budget_month.is_empty() { "/api/v1/budgets" } else { "/api/v1/budgets?month=${s.budget_month}" }
+                f.requests.push(HttpCommand { kind: "budgets", method: "GET", path: move b_path })
+                f.requests.push(HttpCommand { kind: "ai_settings", method: "GET", path: "/api/v1/ai/settings" })
+                queue_tx_fetch(s, mut f)
+            }
         } else {
             s.sync_error = "Could not parse sync status"
         }
@@ -1041,17 +1069,31 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
         s.flash_error = false
         f.requests.push(HttpCommand { kind: "holdings", method: "GET", path: "/api/v1/holdings" })
     } else if a.kind == "sync_run" {
-        s.syncing = false
         if (try std.json.decode<SyncReportView>(a.payload)).ok() is .Some(rep) {
-            s.flash = "Sync complete: ${rep.tx_added} added, ${rep.tx_updated} updated"
-            s.flash_error = false
-            queue_initial_fetches(s, mut f)
+            if rep.status == "running" {
+                s.syncing = true
+                s.flash = "Bank sync running in the background..."
+                s.flash_error = false
+                f.requests.push(HttpCommand { kind: "sync_status", method: "GET", path: "/api/v1/sync/status" })
+            } else {
+                s.syncing = false
+                s.flash = "Sync complete: ${rep.tx_added} added, ${rep.tx_updated} updated"
+                s.flash_error = false
+                queue_initial_fetches(s, mut f)
+            }
+        } else {
+            s.syncing = false
         }
     } else if a.kind == "sf_connect" {
         s.sf_draft = SimpleFinDraft {}
         if (try std.json.decode<SimpleFinConnectView>(a.payload)).ok() is .Some(res) {
             if res.sync is .Some(rep) {
-                s.flash = "Connected SimpleFIN: ${rep.accounts_seen} accounts, ${rep.tx_added} added, ${rep.tx_updated} updated"
+                if rep.status == "running" {
+                    s.syncing = true
+                    s.flash = "Connected SimpleFIN; initial bank sync running in the background..."
+                } else {
+                    s.flash = "Connected SimpleFIN: ${rep.accounts_seen} accounts, ${rep.tx_added} added, ${rep.tx_updated} updated"
+                }
             } else {
                 s.flash = "Connected SimpleFIN"
             }
@@ -2260,6 +2302,7 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
         s.flash_error = false
     }
 
+    f.poll_ms = if s.syncing { 2500 } else { 0 }
     f.html = render_app(s)
     move f
 }

@@ -215,7 +215,7 @@ test "http api serves json endpoints and enforces origin and method guards" {
             let _ = import_monarch_balances(mut db, bal_csv.view_of(), "", false, 1700000000)?
         }
 
-        provide { OpenSSL } {
+        provide { OpenSSL, SyncQueue.None } {
         provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: "" }) } {
             let health = http.call(.Get, "/healthz")
             assert health.status == 200
@@ -830,7 +830,7 @@ test "http monarch import endpoints and favicon route work" {
             db.close()
         }
 
-        provide { OpenSSL } {
+        provide { OpenSSL, SyncQueue.None } {
         provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: static_dir.clone() }) } {
             let fav = http.call(.Get, "/favicon.svg")
             assert fav.status == 200
@@ -1009,7 +1009,7 @@ test "http ai settings save clear and never leak api key" {
             db.close()
         }
 
-        provide { OpenSSL } {
+        provide { OpenSSL, SyncQueue.None } {
         provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: "" }) } {
             let r0 = http.call(.Get, "/api/v1/ai/settings")
             assert r0.status == 200
@@ -1090,7 +1090,7 @@ test "category emoji defaults custom icon patch and bulk transaction edit" {
             let _ = import_monarch_transactions(mut db, csv, now_s)?
         }
 
-        provide { OpenSSL } {
+        provide { OpenSSL, SyncQueue.None } {
         provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: "" }) } {
             let hdrs = "X-Obol-Client: web\r\nContent-Type: application/json\r\n"
 
@@ -1445,7 +1445,7 @@ test "account merge deduplicates monarch and simplefin authorized_date offsets a
             )?
         }
 
-        provide { OpenSSL } {
+        provide { OpenSSL, SyncQueue.None } {
         provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: "" }) } {
             let hdrs = "X-Obol-Client: web\r\nContent-Type: application/json\r\n"
             let resp = http.call(
@@ -1632,6 +1632,97 @@ test "reconcile auto-adopts monarch account by transaction overlap and authorize
         let kept = db.query_params("SELECT external_id, display_name FROM accounts WHERE id = ?", [bsqlite.OwnedVal.Int(mon_id)])?
         assert cell_str(kept, 0, 0)? == "ACT-3061"
         assert cell_str(kept, 0, 1)? == "Amazon Card"
+    }
+}
+
+test "async sync enqueues once, reports sync_in_progress, and cleans up stale runs" {
+    provide { std.sys.Host } {
+        let tmp_dir = "/tmp/obol_async_sync_test"
+        let db_path = "/tmp/obol_async_sync_test/obol.db"
+        let sf_path = "/tmp/obol_async_sync_test/simplefin.url"
+        let _ = try std.sys.Fs.create_dir(tmp_dir)
+        let _ = try std.sys.Fs.remove(db_path)
+        let _ = try std.sys.Fs.remove(sf_path)
+        defer {
+            let _ = try std.sys.Fs.remove(db_path)
+            let _ = try std.sys.Fs.remove(sf_path)
+        }
+        std.sys.Fs.write(sf_path, std.bytes.of_str("https://user:pass@beta-bridge.simplefin.org/simplefin"))?
+
+        let now_s: i64 = 1798690000
+        let db_init = open_db(db_path, now_s)?
+        db_init.close()
+
+        let jobs = std.sync.Channel.new<SyncJob>(4)
+        defer {
+            jobs.close()
+            std.sync.Channel.release(move jobs)
+        }
+        provide { OpenSSL, SyncQueue.Live(jobs) } {
+            provide { ObolApp(ServerConfig {
+                db_path: db_path.clone(),
+                allowed_origin: "http://127.0.0.1:8080",
+                static_dir: "",
+                simplefin_url_file: sf_path.clone(),
+            }) } {
+                let first = http.call(.Post, "/api/v1/sync/run", "X-Obol-Client: web\r\nContent-Type: application/json\r\n", "{\"days\":45}")
+                assert first.status == 202
+                let rep1 = std.json.decode<SyncReport>(std.text.from_utf8_slice(first.body.as_bytes())?)?
+                assert rep1.status == "running"
+
+                let st_running = http.call(.Get, "/api/v1/sync/status")
+                assert st_running.status == 200
+                let sv1 = std.json.decode<SyncStatusResponse>(std.text.from_utf8_slice(st_running.body.as_bytes())?)?
+                assert sv1.sync_in_progress
+                assert sv1.recent_runs.len() == 1
+                assert sv1.recent_runs[0].status == "running"
+
+                // Second concurrent trigger does not enqueue a duplicate job
+                let second = http.call(.Post, "/api/v1/sync/run", "X-Obol-Client: web\r\nContent-Type: application/json\r\n", "{\"days\":30}")
+                assert second.status == 202
+                let rep2 = std.json.decode<SyncReport>(std.text.from_utf8_slice(second.body.as_bytes())?)?
+                assert rep2.status == "running"
+
+                let job1 = match jobs.try_recv() {
+                    .Ok(j) => j
+                    .Err(_) => {
+                        assert false
+                        SyncJob { run_id: 0, days: 0 }
+                    }
+                }
+                assert job1.run_id == sv1.recent_runs[0].id
+                assert job1.days == 45
+                assert jobs.try_recv().is_err()
+
+                // Recording failure updates the existing running row in place
+                {
+                    let db_u = open_db(db_path, now_s + 10)?
+                    defer db_u.close()
+                    record_sync_failure_for_run(mut db_u, "simplefin", "SimpleFIN payment required (HTTP 402)", now_s, now_s + 10, job1.run_id)?
+                }
+
+                let st_done = http.call(.Get, "/api/v1/sync/status")
+                assert st_done.status == 200
+                let sv2 = std.json.decode<SyncStatusResponse>(std.text.from_utf8_slice(st_done.body.as_bytes())?)?
+                assert !sv2.sync_in_progress
+                assert sv2.recent_runs.len() == 1
+                assert sv2.recent_runs[0].status == "error"
+                assert sv2.recent_runs[0].error_message == "SimpleFIN payment required (HTTP 402)"
+
+                // Stale running rows are converted to error on startup cleanup
+                {
+                    let db_stale = open_db(db_path, now_s + 20)?
+                    defer db_stale.close()
+                    let stale_id = start_sync_run(mut db_stale, "simplefin", now_s + 20)?
+                    assert has_running_sync(mut db_stale)?
+                    cleanup_stale_running_syncs(mut db_stale, now_s + 50)?
+                    assert !has_running_sync(mut db_stale)?
+                    let stale_row = db_stale.query_params("SELECT status, error_message FROM sync_runs WHERE id = ?", [bsqlite.OwnedVal.Int(stale_id)])?
+                    assert cell_str(stale_row, 0, 0)? == "error"
+                    assert cell_str(stale_row, 0, 1)? == "interrupted by server restart"
+                }
+            }
+        }
     }
 }
 

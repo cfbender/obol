@@ -557,10 +557,10 @@ pub fn fetch_simplefin_slice(
     }
 }
 
-priv fn fail_sync(mut db: bsqlite.Database, msg: str, started_at: i64) -> Result<SyncReport, str>
+priv fn fail_sync(mut db: bsqlite.Database, msg: str, started_at: i64, run_id: i64) -> Result<SyncReport, str>
     needs { std.sys.Fs, std.sys.Clock } {
     let finished_at = std.sys.Clock.wall().ns / 1000000000
-    match try record_sync_failure(mut db, "simplefin", msg, started_at, finished_at) {
+    match try record_sync_failure_for_run(mut db, "simplefin", msg, started_at, finished_at, run_id) {
         .Ok(_) => {}
         .Err(_) => {}
     }
@@ -577,6 +577,17 @@ pub fn sync_simplefin_from_file(
     extra_ca_pem: str,
     allow_private: bool,
 ) -> Result<SyncReport, str> needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    sync_simplefin_from_file_for_run(mut db, access_url_file, days, now_s, 0, extra_ca_pem, allow_private)
+}
+
+/// Fetches and parses all SimpleFIN slices for `days` without holding a SQLite connection open.
+pub fn fetch_simplefin_batch_from_file(
+    access_url_file: str,
+    days: i64,
+    now_s: i64,
+    extra_ca_pem: str,
+    allow_private: bool,
+) -> Result<SyncBatch, str> needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock } {
     let raw_file = match try std.sys.Fs.read(access_url_file) {
         .Ok(b) => move b
         .Err(_) => return .Err("could not read SimpleFIN Access URL file")
@@ -598,13 +609,13 @@ pub fn sync_simplefin_from_file(
         let req_url = "${access.base_url}/accounts?start-date=$s_ts&end-date=$e_ts&pending=1"
         let reply = match fetch_simplefin_slice(req_url, access.basic_auth, 120000, 8, 5000, 300000, extra_ca_pem, allow_private) {
             .Ok(r) => move r
-            .Err(e) => return fail_sync(mut db, e, now_s)
+            .Err(e) => return .Err(move e)
         }
         if reply.status == 402 {
-            return fail_sync(mut db, "SimpleFIN payment required (HTTP 402)", now_s)
+            return .Err("SimpleFIN payment required (HTTP 402)")
         }
         if reply.status == 403 {
-            return fail_sync(mut db, "SimpleFIN authentication failed (HTTP 403): access may be revoked", now_s)
+            return .Err("SimpleFIN authentication failed (HTTP 403): access may be revoked")
         }
         if reply.status != 200 {
             let detail = scrub_simplefin_error_body(reply.body.view_of())
@@ -613,18 +624,35 @@ pub fn sync_simplefin_from_file(
             } else {
                 "SimpleFIN returned HTTP ${reply.status}: $detail"
             }
-            return fail_sync(mut db, err_msg, now_s)
+            return .Err(move err_msg)
         }
         let slice_batch = match parse_simplefin_json(reply.body.view_of(), now_s) {
             .Ok(b) => move b
-            .Err(e) => return fail_sync(mut db, e, now_s)
+            .Err(e) => return .Err(move e)
         }
         merge_batches(mut merged, slice_batch)
     }
+    .Ok(move merged)
+}
 
-    let rec: Option<SyncReport> = try reconcile_batch(mut db, merged, now_s)
+/// Runs a full SimpleFIN sync and updates an existing `sync_runs` row (`run_id > 0`) on completion or failure.
+pub fn sync_simplefin_from_file_for_run(
+    mut db: bsqlite.Database,
+    access_url_file: str,
+    days: i64,
+    now_s: i64,
+    run_id: i64,
+    extra_ca_pem: str,
+    allow_private: bool,
+) -> Result<SyncReport, str> needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let merged = match fetch_simplefin_batch_from_file(access_url_file, days, now_s, extra_ca_pem, allow_private) {
+        .Ok(b) => move b
+        .Err(e) => return fail_sync(mut db, e, now_s, run_id)
+    }
+    let finished_at = std.sys.Clock.wall().ns / 1000000000
+    let rec: Option<SyncReport> = try reconcile_batch_for_run(mut db, merged, now_s, finished_at, run_id)
     match move rec {
         .Some(rep) => .Ok(move rep)
-        .None => fail_sync(mut db, "failed to write reconciled SimpleFIN batch to SQLite", now_s)
+        .None => fail_sync(mut db, "failed to write reconciled SimpleFIN batch to SQLite", now_s, run_id)
     }
 }

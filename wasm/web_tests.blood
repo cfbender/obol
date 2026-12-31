@@ -521,4 +521,60 @@ test "monarch date groups emoji picker bulk edit detail sheet and category setti
     assert saved_inst.requests[0].method == "PATCH"
     assert saved_inst.requests[0].path == "/api/v1/institutions/9"
     assert saved_inst.requests[0].body.contains("Chase")
+
+    // Async background sync polling flow
+    let trig = reduce_action(mut s, ActionInput { action: "trigger_sync" })
+    assert trig.poll_ms == 2500
+    assert trig.requests.len() == 1
+    assert trig.requests[0].method == "POST"
+    assert trig.requests[0].path == "/api/v1/sync/run"
+    assert trig.html.contains("Syncing...")
+
+    let run_ack = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "sync_run",
+        ok: true,
+        payload: "{\"status\":\"running\"}",
+    })
+    assert run_ack.poll_ms == 2500
+    assert run_ack.html.contains("Bank sync running in the background")
+    assert run_ack.requests.len() == 1
+    assert run_ack.requests[0].path == "/api/v1/sync/status"
+
+    let still_running = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "sync_status",
+        ok: true,
+        payload: "{\"simplefin_configured\":true,\"simplefin_source\":\"saved\",\"sync_in_progress\":true,\"institutions\":[],\"recent_runs\":[{\"id\":5,\"provider\":\"simplefin\",\"started_at\":1798690000,\"finished_at\":0,\"status\":\"running\",\"accounts_seen\":0,\"tx_added\":0,\"tx_updated\":0,\"error_message\":\"\"}]}",
+    })
+    assert still_running.poll_ms == 2500
+    assert still_running.requests.is_empty()
+
+    let failed = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "sync_status",
+        ok: true,
+        payload: "{\"simplefin_configured\":true,\"simplefin_source\":\"saved\",\"sync_in_progress\":false,\"institutions\":[],\"recent_runs\":[{\"id\":5,\"provider\":\"simplefin\",\"started_at\":1798690000,\"finished_at\":1798690117,\"status\":\"error\",\"accounts_seen\":0,\"tx_added\":0,\"tx_updated\":0,\"error_message\":\"SimpleFIN payment required (HTTP 402)\"}]}",
+    })
+    assert failed.poll_ms == 0
+    assert failed.html.contains("SimpleFIN payment required (HTTP 402)")
+    assert failed.requests.len() >= 6
+
+    // Successful background sync completion updates flash and clears poll timer
+    let _ = reduce_action(mut s, ActionInput { action: "trigger_sync" })
+    let _ = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "sync_run",
+        ok: true,
+        payload: "{\"status\":\"running\"}",
+    })
+    let ok_done = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "sync_status",
+        ok: true,
+        payload: "{\"simplefin_configured\":true,\"simplefin_source\":\"saved\",\"sync_in_progress\":false,\"institutions\":[],\"recent_runs\":[{\"id\":6,\"provider\":\"simplefin\",\"started_at\":1798690200,\"finished_at\":1798690215,\"status\":\"ok\",\"accounts_seen\":3,\"tx_added\":4,\"tx_updated\":2,\"error_message\":\"\"}]}",
+    })
+    assert ok_done.poll_ms == 0
+    assert ok_done.html.contains("Sync complete: 4 added, 2 updated")
+    assert ok_done.requests.len() >= 6
 }

@@ -32,6 +32,7 @@ applyPalette(initialPalette);
 
 const root = document.getElementById('root');
 let app = null;
+let syncPollTimer = null;
 
 function patch(parent, next) {
   let node = parent.firstChild;
@@ -89,6 +90,17 @@ function applyFrame(frame) {
     const tpl = document.createElement('template');
     tpl.innerHTML = frame.html;
     patch(root, tpl.content);
+  }
+  if (frame.poll_ms && frame.poll_ms > 0) {
+    if (!syncPollTimer) {
+      syncPollTimer = setTimeout(() => {
+        syncPollTimer = null;
+        runRequest({ kind: 'sync_status', method: 'GET', path: '/api/v1/sync/status' });
+      }, frame.poll_ms);
+    }
+  } else if (syncPollTimer) {
+    clearTimeout(syncPollTimer);
+    syncPollTimer = null;
   }
   for (const req of frame.requests || []) {
     runRequest(req);

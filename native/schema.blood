@@ -232,11 +232,12 @@ ALTER TABLE institutions ADD COLUMN display_name TEXT;
 
 pub fn configure_db(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.set_busy_timeout(std.time.Duration { ns: 5000000000 })
-    let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?
+    let _ = db.exec("PRAGMA foreign_keys = ON;")?
 }
 
 pub fn migrate(mut db: bsqlite.Database, now_s: i64) needs { std.sys.Fs } fails { bsqlite.Error } {
     configure_db(mut db)?
+    let _ = db.exec("PRAGMA journal_mode = WAL;")?
     let _ = db.exec(MIGRATION_V1)?
     let _ = db.exec_params(
         "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (1, ?)",
@@ -264,6 +265,13 @@ pub fn open_db(path: str, now_s: i64) -> bsqlite.Database needs { std.sys.Fs } f
     let db = bsqlite.Database.open_rw(path)?
     errdefer db.close()
     migrate(mut db, now_s)?
+    move db
+}
+
+pub fn open_db_conn(path: str) -> bsqlite.Database needs { std.sys.Fs } fails { bsqlite.Error } {
+    let db = bsqlite.Database.open_rw(path)?
+    errdefer db.close()
+    configure_db(mut db)?
     move db
 }
 
