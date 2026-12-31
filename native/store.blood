@@ -26,6 +26,15 @@ pub struct AccountsResponse {
 }
 
 @derive(std.Json)
+pub struct AccountPatch {
+    pub display_name: Option<str> = .None,
+    pub account_type: Option<str> = .None,
+    pub include_in_net_worth: Option<bool> = .None,
+    pub is_hidden: Option<bool> = .None,
+    pub is_closed: Option<bool> = .None,
+}
+
+@derive(std.Json)
 pub struct CategorySummary {
     pub id: i64,
     pub group_name: str,
@@ -204,7 +213,7 @@ pub fn list_accounts(mut db: bsqlite.Database) -> AccountsResponse needs { std.s
     let sql = r#"
         SELECT
             a.id,
-            COALESCE(i.name, ''),
+            COALESCE(i.display_name, i.name, ''),
             a.name,
             COALESCE(a.display_name, a.name),
             COALESCE(a.mask, ''),
@@ -218,7 +227,7 @@ pub fn list_accounts(mut db: bsqlite.Database) -> AccountsResponse needs { std.s
             (SELECT COUNT(*) FROM balance_snapshots bs WHERE bs.account_id = a.id)
         FROM accounts a
         LEFT JOIN institutions i ON i.id = a.institution_id
-        ORDER BY a.is_closed ASC, a.type ASC, a.name ASC
+        ORDER BY a.is_closed ASC, a.type ASC, COALESCE(a.display_name, a.name) ASC
     "#
     let rows = db.query(sql)?
     let accounts: Vec<AccountSummary> = []
@@ -252,6 +261,124 @@ pub fn list_accounts(mut db: bsqlite.Database) -> AccountsResponse needs { std.s
         total_assets_cents: assets,
         total_liabilities_cents: liabilities,
         net_worth_cents: assets + liabilities,
+    }
+}
+
+priv fn is_valid_account_type(t: str) -> bool {
+    t == "checking"
+        || t == "savings"
+        || t == "credit"
+        || t == "investment"
+        || t == "retirement"
+        || t == "hsa"
+        || t == "loan"
+        || t == "other"
+}
+
+pub fn get_account(mut db: bsqlite.Database, acct_id: i64) -> Option<AccountSummary>
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let rows = db.query_params(
+        r#"
+        SELECT
+            a.id,
+            COALESCE(i.display_name, i.name, ''),
+            a.name,
+            COALESCE(a.display_name, a.name),
+            COALESCE(a.mask, ''),
+            a.type,
+            a.currency,
+            a.current_balance_cents,
+            a.include_in_net_worth,
+            a.is_hidden,
+            a.is_closed,
+            (SELECT COUNT(*) FROM transactions t WHERE t.account_id = a.id),
+            (SELECT COUNT(*) FROM balance_snapshots bs WHERE bs.account_id = a.id)
+        FROM accounts a
+        LEFT JOIN institutions i ON i.id = a.institution_id
+        WHERE a.id = ?
+        LIMIT 1
+        "#,
+        [bsqlite.OwnedVal.Int(acct_id)],
+    )?
+    if rows.is_empty() { return .None }
+    .Some(AccountSummary {
+        id: cell_i64(rows, 0, 0)?,
+        institution_name: cell_str(rows, 0, 1)?,
+        name: cell_str(rows, 0, 2)?,
+        display_name: cell_str(rows, 0, 3)?,
+        mask: cell_str(rows, 0, 4)?,
+        account_type: cell_str(rows, 0, 5)?,
+        currency: cell_str(rows, 0, 6)?,
+        current_balance_cents: cell_i64(rows, 0, 7)?,
+        include_in_net_worth: cell_i64(rows, 0, 8)? != 0,
+        is_hidden: cell_i64(rows, 0, 9)? != 0,
+        is_closed: cell_i64(rows, 0, 10)? != 0,
+        transaction_count: cell_i64(rows, 0, 11)?,
+        snapshot_count: cell_i64(rows, 0, 12)?,
+    })
+}
+
+pub fn patch_account(
+    mut db: bsqlite.Database,
+    acct_id: i64,
+    patch: AccountPatch,
+) -> AccountSummary needs { std.sys.Fs } fails { StoreWriteError } {
+    if acct_id <= 0 { fail StoreWriteError.NotFound }
+    let cur_opt = (try get_account(mut db, acct_id)).ok() ?? fail StoreWriteError.Db
+    let .Some(cur) = move cur_opt else { fail StoreWriteError.NotFound }
+
+    let next_type = match patch.account_type {
+        .Some(raw_t) => {
+            let clean_t = std.text.ascii_lower_str(raw_t.trim())
+            if !is_valid_account_type(clean_t) {
+                fail StoreWriteError.Invalid("invalid account type")
+            }
+            move clean_t
+        }
+        .None => cur.account_type.clone()
+    }
+    let next_nw = patch.include_in_net_worth ?? cur.include_in_net_worth
+    let next_hidden = patch.is_hidden ?? cur.is_hidden
+    let next_closed = patch.is_closed ?? cur.is_closed
+
+    let next_dn_val = match patch.display_name {
+        .Some(raw_dn) => {
+            let clean_dn = raw_dn.trim()
+            if clean_dn.len() > 120 {
+                fail StoreWriteError.Invalid("account display name is too long")
+            }
+            if clean_dn.is_empty() {
+                bsqlite.OwnedVal.Null
+            } else {
+                bsqlite.OwnedVal.text(clean_dn)
+            }
+        }
+        .None => {
+            if cur.display_name == cur.name {
+                bsqlite.OwnedVal.Null
+            } else {
+                bsqlite.OwnedVal.text(cur.display_name)
+            }
+        }
+    }
+
+    let upd = try db.exec_params(
+        "UPDATE accounts SET display_name = ?, type = ?, include_in_net_worth = ?, is_hidden = ?, is_closed = ? WHERE id = ?",
+        [
+            move next_dn_val,
+            bsqlite.OwnedVal.text(next_type),
+            bsqlite.OwnedVal.Int(if next_nw { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if next_hidden { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(if next_closed { 1 } else { 0 }),
+            bsqlite.OwnedVal.Int(acct_id),
+        ],
+    )
+    if upd.is_err() { fail StoreWriteError.Db }
+
+    let refreshed = (try get_account(mut db, acct_id)).ok() ?? fail StoreWriteError.Db
+    match move refreshed {
+        .Some(a) => move a
+        .None => fail StoreWriteError.NotFound
     }
 }
 

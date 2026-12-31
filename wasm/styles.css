@@ -849,8 +849,17 @@ select:focus-visible {
   align-items: end;
 }
 
+.sf-form {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 150px;
+  gap: 10px;
+  align-items: end;
+}
+
 .ai-form input[type="text"],
-.ai-form input[type="password"] {
+.ai-form input[type="password"],
+.sf-form input[type="password"],
+.sf-form select {
   min-height: 36px;
   padding: 0 10px;
   border: 1px solid var(--rule-strong);
@@ -860,6 +869,7 @@ select:focus-visible {
   font: inherit;
   font-size: 13.5px;
   width: 100%;
+  max-width: none;
 }
 
 .ai-foot {
@@ -1117,7 +1127,7 @@ code {
 .acct-row {
   width: 100%;
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) 130px;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
   align-items: center;
   gap: 16px;
   padding: 13px 8px;
@@ -1133,6 +1143,37 @@ code {
 
 .acct-row:hover {
   background: var(--band);
+}
+
+.acct-head-actions {
+  margin-top: 12px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.acct-right {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+}
+
+.acct-edit-btn {
+  opacity: 0.72;
+  flex-shrink: 0;
+}
+
+.acct-edit-btn:hover {
+  opacity: 1;
+}
+
+.acct-edit-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 18px;
+  padding: 4px 0;
 }
 
 .acct-name {
@@ -1980,6 +2021,7 @@ code {
   .holding-form,
   .rule-form,
   .ai-form,
+  .sf-form,
   .palette-grid {
     grid-template-columns: 1fr;
   }
@@ -2032,10 +2074,10 @@ code {
     grid-row: 1;
   }
 
-  .acct-bal {
+  .acct-right {
     grid-column: 2;
     grid-row: 1;
-    align-self: start;
+    align-self: center;
   }
 
   .acct-activity {

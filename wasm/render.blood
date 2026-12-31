@@ -328,13 +328,54 @@ priv fn render_account_group(accounts: Vec<AccountSummary>, title: str) -> str {
         let snap_word = if a.snapshot_count == 1 { "snapshot" } else { "snapshots" }
         let type_lbl = format_account_type(a.account_type)
         let sub_lbl = if a.institution_name.is_empty() { type_lbl.clone() } else { "${a.institution_name}, $type_lbl" }
-        out.push("<button type=\"button\" class=\"acct-row\" data-action=\"open_account\" data-tx=\"${a.id}\">")
-        out.push("<div><div class=\"acct-name\">${escape_html(a.display_name)}</div><div class=\"acct-inst\">${escape_html(sub_lbl)}</div></div>")
+        out.push("<div class=\"acct-row\" role=\"button\" tabindex=\"0\" data-action=\"open_account\" data-tx=\"${a.id}\">")
+        out.push("<div class=\"acct-main\"><div class=\"acct-name\">${escape_html(a.display_name)}")
+        if a.is_hidden { out.push("<span class=\"status-tag\">Hidden</span>") }
+        if a.is_closed { out.push("<span class=\"status-tag\">Closed</span>") }
+        out.push("</div><div class=\"acct-inst\">${escape_html(sub_lbl)}</div></div>")
         out.push("<div class=\"acct-activity num\"><span>${a.transaction_count} $tx_word</span><span>${a.snapshot_count} $snap_word</span></div>")
-        out.push("<div class=\"$bal_cls\">${escape_html(format_usd(a.current_balance_cents))}</div>")
-        out.push("</button>")
+        out.push("<div class=\"acct-right\"><div class=\"$bal_cls\">${escape_html(format_usd(a.current_balance_cents))}</div>")
+        out.push("<button type=\"button\" class=\"btn-icon acct-edit-btn\" data-action=\"open_acct_edit\" data-tx=\"${a.id}\" title=\"Edit account\" aria-label=\"Edit ${escape_html(a.display_name)}\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M13.8 3.6l2.6 2.6-9.5 9.5-3.4.8.8-3.4 9.5-9.5z\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linejoin=\"round\"/></svg></button>")
+        out.push("</div></div>")
     }
     out.push("</div></section>")
+    out
+}
+
+priv fn render_account_editor_sheet(ed: AccountEditDraft) -> str {
+    let out = "<div class=\"sheet-backdrop sheet-backdrop-top\" data-action=\"close_acct_edit\" aria-hidden=\"true\"></div>"
+    out.push("<aside class=\"cat-picker-sheet add-tx-sheet\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Edit account\">")
+    out.push("<div class=\"sheet-grab\" aria-hidden=\"true\"></div>")
+    out.push("<div class=\"sheet-head\"><div class=\"sheet-title\">Edit account</div><button type=\"button\" class=\"btn-icon\" aria-label=\"Close\" data-action=\"close_acct_edit\">&times;</button></div>")
+    out.push("<div class=\"sheet-body\">")
+    if !ed.error.is_empty() {
+        out.push("<div class=\"editor-err\" role=\"alert\">${escape_html(ed.error)}</div>")
+    }
+    if !ed.original_name.is_empty() {
+        out.push("<div class=\"sheet-stmt\"><span>Bank / source name</span><code>${escape_html(ed.original_name)}</code></div>")
+    }
+    out.push("<div class=\"sheet-fields\">")
+    out.push("<label class=\"field\"><span>Custom display name</span><input type=\"text\" data-input=\"acct_edit_name\" value=\"${escape_html(ed.display_name)}\" placeholder=\"${escape_html(ed.original_name)}\"/></label>")
+    out.push("<div class=\"state-msg\">Leave blank to restore the original bank name. Custom names stay intact across future bank syncs.</div>")
+    let types: Vec<str> = ["checking", "savings", "credit", "investment", "retirement", "hsa", "loan", "other"]
+    out.push("<label class=\"field\"><span>Account type</span><select class=\"filter-select sheet-select\" data-change=\"acct_edit_type\">")
+    for t in types {
+        let sel = if ed.account_type == t { " selected" } else { "" }
+        out.push("<option value=\"$t\"$sel>${escape_html(format_account_type(t))}</option>")
+    }
+    out.push("</select></label>")
+    let nw_chk = if ed.include_in_net_worth { " checked" } else { "" }
+    let hid_chk = if ed.is_hidden { " checked" } else { "" }
+    let cls_chk = if ed.is_closed { " checked" } else { "" }
+    out.push("<div class=\"acct-edit-checks\">")
+    out.push("<label class=\"rollover-toggle\"><input type=\"checkbox\" data-change=\"acct_edit_nw\"$nw_chk/><span>Include in net worth</span></label>")
+    out.push("<label class=\"rollover-toggle\"><input type=\"checkbox\" data-change=\"acct_edit_hidden\"$hid_chk/><span>Hidden</span></label>")
+    out.push("<label class=\"rollover-toggle\"><input type=\"checkbox\" data-change=\"acct_edit_closed\"$cls_chk/><span>Closed</span></label>")
+    out.push("</div>")
+    let dis = if ed.saving { " disabled" } else { "" }
+    let lbl = if ed.saving { "Saving..." } else { "Save account" }
+    out.push("<div class=\"field-actions\"><button type=\"button\" class=\"btn-primary\" data-action=\"save_acct_edit\"$dis>$lbl</button><button type=\"button\" class=\"btn-subtle\" data-action=\"close_acct_edit\">Cancel</button></div>")
+    out.push("</div></div></aside>")
     out
 }
 
@@ -346,7 +387,16 @@ priv fn render_accounts(s: AppState) -> str {
     let out = "<section class=\"folio-head\" aria-label=\"Balance sheet summary\">"
     out.push("<div><div class=\"folio-primary-label\">Balance sheet</div>")
     out.push("<h1 class=\"folio-figure num\">${escape_html(format_usd(s.accounts.net_worth_cents))}</h1>")
-    out.push("<div class=\"folio-delta section-meta\">Net worth across ${s.accounts.accounts.len()} $acct_word</div></div>")
+    out.push("<div class=\"folio-delta section-meta\">Net worth across ${s.accounts.accounts.len()} $acct_word</div>")
+    out.push("<div class=\"acct-head-actions\">")
+    if s.sync_status.simplefin_configured {
+        let sdis = if s.syncing { " disabled" } else { "" }
+        let slbl = if s.syncing { "Syncing..." } else { "Sync banks" }
+        out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"trigger_sync\"$sdis>$slbl</button>")
+    } else {
+        out.push("<a href=\"/settings\" class=\"btn-subtle\" data-nav=\"/settings\">Connect bank sync</a>")
+    }
+    out.push("</div></div>")
     out.push("<div class=\"folio-figures folio-2\">")
     out.push("<div><div class=\"folio-stat-label\">Total assets</div><div class=\"folio-stat-val num\">${escape_html(format_usd(s.accounts.total_assets_cents))}</div></div>")
     out.push("<div><div class=\"folio-stat-label\">Total liabilities</div><div class=\"folio-stat-val num neg\">${escape_html(format_usd(s.accounts.total_liabilities_cents))}</div></div>")
@@ -363,6 +413,9 @@ priv fn render_accounts(s: AppState) -> str {
     }
     out.push("</div>")
     out.push(render_holdings_section(s))
+    if s.acct_editor is .Some(ed) {
+        out.push(render_account_editor_sheet(ed))
+    }
     out
 }
 
@@ -937,6 +990,28 @@ priv fn render_transactions(s: AppState) -> str {
     out
 }
 
+priv fn render_institution_editor_sheet(ed: InstitutionEditDraft) -> str {
+    let out = "<div class=\"sheet-backdrop sheet-backdrop-top\" data-action=\"close_inst_edit\" aria-hidden=\"true\"></div>"
+    out.push("<aside class=\"cat-picker-sheet add-tx-sheet\" role=\"dialog\" aria-modal=\"true\" aria-label=\"Edit institution\">")
+    out.push("<div class=\"sheet-grab\" aria-hidden=\"true\"></div>")
+    out.push("<div class=\"sheet-head\"><div class=\"sheet-title\">Edit institution</div><button type=\"button\" class=\"btn-icon\" aria-label=\"Close\" data-action=\"close_inst_edit\">&times;</button></div>")
+    out.push("<div class=\"sheet-body\">")
+    if !ed.error.is_empty() {
+        out.push("<div class=\"editor-err\" role=\"alert\">${escape_html(ed.error)}</div>")
+    }
+    if !ed.original_name.is_empty() {
+        out.push("<div class=\"sheet-stmt\"><span>Bank / provider name</span><code>${escape_html(ed.original_name)}</code></div>")
+    }
+    out.push("<div class=\"sheet-fields\">")
+    out.push("<label class=\"field\"><span>Custom display name</span><input type=\"text\" data-input=\"inst_edit_name\" value=\"${escape_html(ed.display_name)}\" placeholder=\"${escape_html(ed.original_name)}\"/></label>")
+    out.push("<div class=\"state-msg\">Leave blank to restore the original provider name. Custom names stay intact across future bank syncs and appear on Accounts.</div>")
+    let dis = if ed.saving { " disabled" } else { "" }
+    let lbl = if ed.saving { "Saving..." } else { "Save institution" }
+    out.push("<div class=\"field-actions\"><button type=\"button\" class=\"btn-primary\" data-action=\"save_inst_edit\"$dis>$lbl</button><button type=\"button\" class=\"btn-subtle\" data-action=\"close_inst_edit\">Cancel</button></div>")
+    out.push("</div></div></aside>")
+    out
+}
+
 priv fn format_provider_name(p: str) -> str {
     if p == "simplefin" { return "SimpleFIN" }
     if p == "snaptrade" { return "SnapTrade" }
@@ -959,7 +1034,7 @@ priv fn render_settings_page(s: AppState) -> str {
         let lbl = if s.syncing { "Syncing..." } else { "Sync now" }
         out.push("<button type=\"button\" class=\"btn-primary\" data-action=\"trigger_sync\"$dis>$lbl</button>")
     } else {
-        out.push("<span class=\"section-meta\">SimpleFIN secret file not configured</span>")
+        out.push("<span class=\"section-meta\">SimpleFIN not connected</span>")
     }
     out.push("</div></div>")
 
@@ -1008,16 +1083,57 @@ priv fn render_settings_page(s: AppState) -> str {
 
     out.push("</div></div>")
 
-    // Institutions section
-    out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">Connected institutions</h2>")
-    if !s.sync_status.simplefin_configured {
-        out.push("<span class=\"section-meta\">Run <code>obol simplefin-claim</code> and pass <code>--simplefin-url-file</code> to enable automatic 12h sync.</span>")
+    // Bank sync & Connected institutions section (Web SimpleFIN setup)
+    let sf_status_lbl = if s.sync_status.simplefin_configured {
+        if s.sync_status.simplefin_source == "saved" { "SimpleFIN · Connected" }
+        else { "SimpleFIN · Secret file active" }
+    } else {
+        "SimpleFIN · Not connected"
     }
+    let sf_ph = if s.sync_status.simplefin_configured {
+        "Paste a new SimpleFIN Setup Token or Access URL to replace"
+    } else {
+        "Paste SimpleFIN Setup Token or https://... Access URL"
+    }
+    let sf_dis = if s.sf_draft.connecting || s.syncing { " disabled" } else { "" }
+    let sf_btn_lbl = if s.sf_draft.connecting {
+        "Connecting..."
+    } else if s.sync_status.simplefin_configured {
+        "Replace & sync"
+    } else {
+        "Connect & sync"
+    }
+    let d30 = if s.sf_draft.days_text == "30" { " selected" } else { "" }
+    let d60 = if s.sf_draft.days_text == "60" || s.sf_draft.days_text.is_empty() { " selected" } else { "" }
+    let d90 = if s.sf_draft.days_text == "90" { " selected" } else { "" }
+    let d180 = if s.sf_draft.days_text == "180" { " selected" } else { "" }
+    let d365 = if s.sf_draft.days_text == "365" { " selected" } else { "" }
+
+    out.push("<div class=\"sync-subsection\"><div class=\"section-head\"><h2 class=\"section-title\">Bank sync &amp; institutions</h2><span class=\"section-meta\">$sf_status_lbl</span></div>")
+    if !s.sf_draft.error.is_empty() {
+        out.push("<div class=\"editor-err\" role=\"alert\">${escape_html(s.sf_draft.error)}</div>")
+    }
+    out.push("<div class=\"ai-panel\">")
+    out.push("<div class=\"state-msg\">Connect SimpleFIN directly from the web by pasting a one-time Setup Token from SimpleFIN Bridge or an existing Access URL. Credentials are stored locally with <code>0600</code> permissions alongside your database and synced automatically.</div>")
+    out.push("<div class=\"sf-form\">")
+    out.push("<label class=\"field\"><span>SimpleFIN Setup Token or Access URL</span><input type=\"password\" autocomplete=\"off\" data-input=\"sf_token_input\" value=\"${escape_html(s.sf_draft.token_or_url)}\" placeholder=\"$sf_ph\"/></label>")
+    out.push("<label class=\"field\"><span>Initial lookback</span><select class=\"filter-select\" data-change=\"sf_days_change\"><option value=\"30\"$d30>30 days</option><option value=\"60\"$d60>60 days</option><option value=\"90\"$d90>90 days</option><option value=\"180\"$d180>180 days</option><option value=\"365\"$d365>365 days</option></select></label>")
     out.push("</div>")
+    out.push("<div class=\"ai-foot\"><span class=\"state-msg\">Background sync checks connected banks automatically every 12 hours.</span><div class=\"field-actions\">")
+    if s.sync_status.simplefin_source == "saved" {
+        out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"disconnect_simplefin\"$sf_dis>Disconnect</button>")
+    }
+    if s.sync_status.simplefin_configured {
+        let s_lbl = if s.syncing { "Syncing..." } else { "Sync now" }
+        out.push("<button type=\"button\" class=\"btn-subtle\" data-action=\"trigger_sync\"$sf_dis>$s_lbl</button>")
+    }
+    out.push("<button type=\"button\" class=\"btn-primary\" data-action=\"connect_simplefin\"$sf_dis>$sf_btn_lbl</button>")
+    out.push("</div></div></div>")
+
     if !s.sync_error.is_empty() {
         out.push(render_error_block("Could not load sync status", s.sync_error))
     } else if s.sync_status.institutions.is_empty() {
-        out.push("<div class=\"state-block\"><div class=\"state-msg\">No institutions connected yet.</div></div>")
+        out.push("<div class=\"state-block\"><div class=\"state-msg\">No institutions synced yet. Connect SimpleFIN above to pull your banks and accounts.</div></div>")
     } else {
         out.push("<div class=\"acct-list\">")
         for inst in s.sync_status.institutions {
@@ -1038,10 +1154,14 @@ priv fn render_settings_page(s: AppState) -> str {
                 out.push("<div class=\"acct-inst\">${escape_html(inst.domain)}</div>")
             }
             out.push("</div>")
-            out.push("<div class=\"acct-activity num\"><span>${escape_html(prov_lbl)}</span><span>${inst.account_count} $aw</span></div>")
-            out.push("</div>")
+            out.push("<div class=\"acct-right\"><div class=\"acct-activity num\"><span>${escape_html(prov_lbl)}</span><span>${inst.account_count} $aw</span></div>")
+            out.push("<button type=\"button\" class=\"btn-icon acct-edit-btn\" data-action=\"open_inst_edit\" data-tx=\"${inst.id}\" title=\"Rename institution\" aria-label=\"Edit ${escape_html(inst.name)}\"><svg width=\"15\" height=\"15\" viewBox=\"0 0 20 20\" fill=\"none\" aria-hidden=\"true\"><path d=\"M13.8 3.6l2.6 2.6-9.5 9.5-3.4.8.8-3.4 9.5-9.5z\" stroke=\"currentColor\" stroke-width=\"1.6\" stroke-linejoin=\"round\"/></svg></button>")
+            out.push("</div></div>")
         }
         out.push("</div>")
+    }
+    if s.inst_editor is .Some(ied) {
+        out.push(render_institution_editor_sheet(ied))
     }
     out.push("</div>")
 

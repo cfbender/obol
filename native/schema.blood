@@ -1,6 +1,6 @@
 namespace obol
 
-pub const SCHEMA_VERSION: i64 = 2
+pub const SCHEMA_VERSION: i64 = 3
 
 priv const MIGRATION_V1: str = r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -226,6 +226,10 @@ WHERE group_name = 'Imported'
   );
 "#
 
+priv const MIGRATION_V3: str = r#"
+ALTER TABLE institutions ADD COLUMN display_name TEXT;
+"#
+
 pub fn configure_db(mut db: bsqlite.Database) needs { std.sys.Fs } fails { bsqlite.Error } {
     db.set_busy_timeout(std.time.Duration { ns: 5000000000 })
     let _ = db.exec("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")?
@@ -243,6 +247,14 @@ pub fn migrate(mut db: bsqlite.Database, now_s: i64) needs { std.sys.Fs } fails 
         let _ = db.exec(MIGRATION_V2)?
         let _ = db.exec_params(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (2, ?)",
+            [bsqlite.OwnedVal.Int(now_s)],
+        )?
+    }
+    let v3 = db.query("SELECT version FROM schema_migrations WHERE version = 3 LIMIT 1")?
+    if v3.is_empty() {
+        let _ = db.exec(MIGRATION_V3)?
+        let _ = db.exec_params(
+            "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (3, ?)",
             [bsqlite.OwnedVal.Int(now_s)],
         )?
     }

@@ -332,6 +332,59 @@ pub fn claim_simplefin_token(
     .Ok(())
 }
 
+/// Default path for a web-managed SimpleFIN Access URL secret file alongside the SQLite DB.
+pub fn default_simplefin_url_path(db_path: str) -> str {
+    let trimmed = db_path.trim()
+    if trimmed.is_empty() || trimmed == ":memory:" {
+        return ""
+    }
+    let dir = (try std.path.parent(trimmed)).ok() ?? "."
+    std.path.join(dir, "simplefin.url")
+}
+
+priv fn readable_secret_path(path: str) -> bool needs { std.sys.Fs } {
+    if path.trim().is_empty() { return false }
+    let .Ok(raw) = (try std.sys.Fs.read(path)) else { return false }
+    let text = (try std.text.from_utf8_slice(raw.view_of())).ok() ?? return false
+    !text.trim().is_empty()
+}
+
+/// Resolves the active SimpleFIN Access URL file from (1) web-saved file alongside the DB,
+/// or (2) explicitly configured `--simplefin-url-file` / `OBOL_SIMPLEFIN_URL_FILE`.
+pub fn resolve_simplefin_url_file(db_path: str, configured_url_file: str) -> (str, str)
+    needs { std.sys.Fs } {
+    let saved_path = default_simplefin_url_path(db_path)
+    if readable_secret_path(saved_path) {
+        return (move saved_path, "saved")
+    }
+    if readable_secret_path(configured_url_file) {
+        return (configured_url_file.clone(), "file")
+    }
+    ("", "")
+}
+
+/// Validates a SimpleFIN Access URL and stores it at `out_path` with mode 0600.
+pub fn save_simplefin_access_url(raw_url: str, out_path: str) -> Result<(), str>
+    needs { OpenSSL } {
+    let clean = raw_url.trim()
+    defer { std.text.zeroize(mut clean) }
+    let _ = match parse_access_url(clean) {
+        .Ok(parsed) => move parsed
+        .Err(e) => return .Err(move e)
+    }
+    if !write_secret_file(out_path, "$clean\n") {
+        return .Err("failed writing SimpleFIN Access URL secret file")
+    }
+    .Ok(())
+}
+
+/// Removes the web-managed SimpleFIN Access URL file alongside `db_path` if present.
+pub fn disconnect_simplefin_web(db_path: str) -> bool needs { std.sys.Fs } {
+    let saved_path = default_simplefin_url_path(db_path)
+    if saved_path.is_empty() { return false }
+    (try std.sys.Fs.remove(saved_path)).is_ok()
+}
+
 priv fn fail_sync(mut db: bsqlite.Database, msg: str, now_s: i64) -> Result<SyncReport, str>
     needs { std.sys.Fs } {
     match try record_sync_failure(mut db, "simplefin", msg, now_s) {

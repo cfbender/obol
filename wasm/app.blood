@@ -175,6 +175,7 @@ pub struct InstitutionStatusView {
     pub id: i64 = 0,
     pub provider: str = "",
     pub name: str = "",
+    pub original_name: str = "",
     pub domain: str = "",
     pub status: str = "",
     pub last_synced_at: i64 = 0,
@@ -198,6 +199,7 @@ pub struct SyncRunView {
 @derive(std.Json)
 pub struct SyncStatusView {
     pub simplefin_configured: bool = false,
+    pub simplefin_source: str = "",
     pub institutions: Vec<InstitutionStatusView> = [],
     pub recent_runs: Vec<SyncRunView> = [],
 }
@@ -485,6 +487,61 @@ pub struct TxCreatePayload {
     pub notes: str = "",
 }
 
+@derive(std.Json)
+pub struct PatchAccountPayload {
+    pub display_name: str = "",
+    pub account_type: str = "",
+    pub include_in_net_worth: bool = true,
+    pub is_hidden: bool = false,
+    pub is_closed: bool = false,
+}
+
+@derive(std.Json)
+pub struct SimpleFinConnectPayload {
+    pub setup_token: str = "",
+    pub sync_now: bool = true,
+    pub days: i64 = 60,
+}
+
+@derive(std.Json)
+pub struct SimpleFinConnectView {
+    pub connected: bool = false,
+    pub source: str = "",
+    pub sync: Option<SyncReportView> = .None,
+}
+
+pub struct SimpleFinDraft {
+    pub token_or_url: str = "",
+    pub days_text: str = "60",
+    pub connecting: bool = false,
+    pub error: str = "",
+}
+
+@derive(std.Json)
+pub struct PatchInstitutionPayload {
+    pub display_name: str = "",
+}
+
+pub struct InstitutionEditDraft {
+    pub inst_id: i64 = 0,
+    pub original_name: str = "",
+    pub display_name: str = "",
+    pub saving: bool = false,
+    pub error: str = "",
+}
+
+pub struct AccountEditDraft {
+    pub account_id: i64 = 0,
+    pub original_name: str = "",
+    pub display_name: str = "",
+    pub account_type: str = "checking",
+    pub include_in_net_worth: bool = true,
+    pub is_hidden: bool = false,
+    pub is_closed: bool = false,
+    pub saving: bool = false,
+    pub error: str = "",
+}
+
 pub struct TxCreateDraft {
     pub account_id: i64 = 0,
     pub date: str = "",
@@ -546,6 +603,9 @@ pub struct AppState {
     pub show_unbudgeted: bool = false,
     pub add_tx_open: bool = false,
     pub add_tx_draft: TxCreateDraft = TxCreateDraft {},
+    pub sf_draft: SimpleFinDraft = SimpleFinDraft {},
+    pub acct_editor: Option<AccountEditDraft> = .None,
+    pub inst_editor: Option<InstitutionEditDraft> = .None,
     pub select_mode: bool = false,
     pub selected_tx_ids: Vec<i64> = [],
     pub cat_picker_tx_id: i64 = 0,
@@ -791,6 +851,23 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
             s.loaded = true
         } else {
             if a.kind == "sync_run" { s.syncing = false }
+            if a.kind == "sf_connect" {
+                s.sf_draft.connecting = false
+                s.sf_draft.error = msg.clone()
+            }
+            if a.kind == "sf_disconnect" { s.sf_draft.connecting = false }
+            if a.kind == "patch_account" && s.acct_editor is .Some(orig) {
+                let ae = orig.clone()
+                ae.saving = false
+                ae.error = msg.clone()
+                s.acct_editor = .Some(move ae)
+            }
+            if a.kind == "patch_institution" && s.inst_editor is .Some(orig) {
+                let ie = orig.clone()
+                ie.saving = false
+                ie.error = msg.clone()
+                s.inst_editor = .Some(move ie)
+            }
             if a.kind == "ai_save" { s.ai_draft.saving = false }
             if a.kind == "ai_categorize" { s.ai_categorizing = false }
             if a.kind == "paypal_import" || a.kind == "monarch_tx_import" || a.kind == "monarch_balances_import" {
@@ -945,6 +1022,40 @@ priv fn handle_response(mut s: AppState, a: ActionInput, mut f: FrameOutput) {
             s.flash_error = false
             queue_initial_fetches(s, mut f)
         }
+    } else if a.kind == "sf_connect" {
+        s.sf_draft = SimpleFinDraft {}
+        if (try std.json.decode<SimpleFinConnectView>(a.payload)).ok() is .Some(res) {
+            if res.sync is .Some(rep) {
+                s.flash = "Connected SimpleFIN: ${rep.accounts_seen} accounts, ${rep.tx_added} added, ${rep.tx_updated} updated"
+            } else {
+                s.flash = "Connected SimpleFIN"
+            }
+            s.flash_error = false
+            queue_initial_fetches(s, mut f)
+        }
+    } else if a.kind == "sf_disconnect" {
+        s.sf_draft.connecting = false
+        s.sf_draft.error = ""
+        if (try std.json.decode<SyncStatusView>(a.payload)).ok() is .Some(st) {
+            s.sync_status = move st
+        }
+        s.flash = "Disconnected web SimpleFIN sync"
+        s.flash_error = false
+        f.requests.push(HttpCommand { kind: "sync_status", method: "GET", path: "/api/v1/sync/status" })
+    } else if a.kind == "patch_account" {
+        s.acct_editor = .None
+        s.flash = "Account updated"
+        s.flash_error = false
+        f.requests.push(HttpCommand { kind: "accounts", method: "GET", path: "/api/v1/accounts" })
+        f.requests.push(HttpCommand { kind: "net_worth", method: "GET", path: "/api/v1/net-worth" })
+        f.requests.push(HttpCommand { kind: "review", method: "GET", path: "/api/v1/transactions?needs_review=true&limit=25" })
+        queue_tx_fetch(s, mut f)
+    } else if a.kind == "patch_institution" {
+        s.inst_editor = .None
+        s.flash = "Institution updated"
+        s.flash_error = false
+        f.requests.push(HttpCommand { kind: "sync_status", method: "GET", path: "/api/v1/sync/status" })
+        f.requests.push(HttpCommand { kind: "accounts", method: "GET", path: "/api/v1/accounts" })
     } else if a.kind == "paypal_import" {
         s.importing = false
         if (try std.json.decode<ImportReportView>(a.payload)).ok() is .Some(rep) {
@@ -1097,6 +1208,8 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
         let next = normalize_route(a.path)
         s.route = next.clone()
         s.editor = .None
+        s.acct_editor = .None
+        s.inst_editor = .None
         s.add_tx_open = false
         s.cat_picker_tx_id = 0
         s.cat_picker_search = ""
@@ -1114,6 +1227,10 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
             s.cat_picker_search = ""
         } else if s.add_tx_open {
             s.add_tx_open = false
+        } else if s.acct_editor is .Some(_) {
+            s.acct_editor = .None
+        } else if s.inst_editor is .Some(_) {
+            s.inst_editor = .None
         } else if s.editor is .Some(_) {
             s.editor = .None
         } else if s.editing_cat_id != 0 {
@@ -1329,6 +1446,153 @@ pub fn reduce_action(mut s: AppState, a: ActionInput) -> FrameOutput {
                 path: "/api/v1/sync/run",
                 body: "{\"days\":30}",
             })
+        }
+    } else if a.action == "sf_token_input" {
+        s.sf_draft.token_or_url = a.value.clone()
+        s.sf_draft.error = ""
+    } else if a.action == "sf_days_change" {
+        s.sf_draft.days_text = a.value.clone()
+    } else if a.action == "connect_simplefin" {
+        if !s.sf_draft.connecting {
+            let tok = s.sf_draft.token_or_url.trim()
+            if tok.is_empty() {
+                s.sf_draft.error = "Paste a SimpleFIN Setup Token or Access URL"
+            } else {
+                let days = (try std.num.parse_i64(s.sf_draft.days_text.trim())).ok() ?? 60
+                s.sf_draft.connecting = true
+                s.sf_draft.error = ""
+                f.requests.push(HttpCommand {
+                    kind: "sf_connect",
+                    method: "POST",
+                    path: "/api/v1/sync/simplefin/connect",
+                    body: std.json.encode(SimpleFinConnectPayload {
+                        setup_token: move tok,
+                        sync_now: true,
+                        days,
+                    }),
+                })
+            }
+        }
+    } else if a.action == "disconnect_simplefin" {
+        if !s.sf_draft.connecting {
+            s.sf_draft.connecting = true
+            s.sf_draft.error = ""
+            f.requests.push(HttpCommand {
+                kind: "sf_disconnect",
+                method: "DELETE",
+                path: "/api/v1/sync/simplefin",
+            })
+        }
+    } else if a.action == "open_acct_edit" {
+        for acct in s.accounts.accounts {
+            if acct.id == a.tx_id {
+                s.acct_editor = .Some(AccountEditDraft {
+                    account_id: acct.id,
+                    original_name: acct.name.clone(),
+                    display_name: acct.display_name.clone(),
+                    account_type: acct.account_type.clone(),
+                    include_in_net_worth: acct.include_in_net_worth,
+                    is_hidden: acct.is_hidden,
+                    is_closed: acct.is_closed,
+                })
+                break
+            }
+        }
+    } else if a.action == "close_acct_edit" {
+        s.acct_editor = .None
+    } else if a.action == "acct_edit_name" {
+        if s.acct_editor is .Some(orig) {
+            let ae = orig.clone()
+            ae.display_name = a.value.clone()
+            ae.error = ""
+            s.acct_editor = .Some(move ae)
+        }
+    } else if a.action == "acct_edit_type" {
+        if s.acct_editor is .Some(orig) {
+            let ae = orig.clone()
+            ae.account_type = a.value.clone()
+            s.acct_editor = .Some(move ae)
+        }
+    } else if a.action == "acct_edit_nw" {
+        if s.acct_editor is .Some(orig) {
+            let ae = orig.clone()
+            ae.include_in_net_worth = a.flag
+            s.acct_editor = .Some(move ae)
+        }
+    } else if a.action == "acct_edit_hidden" {
+        if s.acct_editor is .Some(orig) {
+            let ae = orig.clone()
+            ae.is_hidden = a.flag
+            s.acct_editor = .Some(move ae)
+        }
+    } else if a.action == "acct_edit_closed" {
+        if s.acct_editor is .Some(orig) {
+            let ae = orig.clone()
+            ae.is_closed = a.flag
+            s.acct_editor = .Some(move ae)
+        }
+    } else if a.action == "save_acct_edit" {
+        if s.acct_editor is .Some(orig) {
+            if !orig.saving {
+                let ae = orig.clone()
+                ae.saving = true
+                ae.error = ""
+                let aid = ae.account_id
+                let body = std.json.encode(PatchAccountPayload {
+                    display_name: ae.display_name.trim(),
+                    account_type: ae.account_type.clone(),
+                    include_in_net_worth: ae.include_in_net_worth,
+                    is_hidden: ae.is_hidden,
+                    is_closed: ae.is_closed,
+                })
+                s.acct_editor = .Some(move ae)
+                f.requests.push(HttpCommand {
+                    kind: "patch_account",
+                    method: "PATCH",
+                    path: "/api/v1/accounts/$aid",
+                    body: move body,
+                })
+            }
+        }
+    } else if a.action == "open_inst_edit" {
+        for inst in s.sync_status.institutions {
+            if inst.id == a.tx_id {
+                let orig = if !inst.original_name.is_empty() { inst.original_name.clone() } else { inst.name.clone() }
+                s.inst_editor = .Some(InstitutionEditDraft {
+                    inst_id: inst.id,
+                    original_name: move orig,
+                    display_name: inst.name.clone(),
+                })
+                break
+            }
+        }
+    } else if a.action == "close_inst_edit" {
+        s.inst_editor = .None
+    } else if a.action == "inst_edit_name" {
+        if s.inst_editor is .Some(orig) {
+            let ie = orig.clone()
+            ie.display_name = a.value.clone()
+            ie.error = ""
+            s.inst_editor = .Some(move ie)
+        }
+    } else if a.action == "save_inst_edit" {
+        if s.inst_editor is .Some(orig) {
+            if !orig.saving {
+                let ie = orig.clone()
+                ie.saving = true
+                ie.error = ""
+                let iid = ie.inst_id
+                let body = std.json.encode(PatchInstitutionPayload {
+                    display_name: ie.display_name.trim(),
+                })
+                s.inst_editor = .Some(move ie)
+                f.requests.push(HttpCommand {
+                    kind: "patch_institution",
+                    method: "PATCH",
+                    path: "/api/v1/institutions/$iid",
+                    body: move body,
+                })
+            }
         }
     } else if a.action == "import_paypal_csv" {
         if !a.value.trim().is_empty() && !s.importing {

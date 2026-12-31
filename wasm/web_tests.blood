@@ -441,4 +441,57 @@ test "monarch date groups emoji picker bulk edit detail sheet and category setti
     assert !bud.html.contains("Travel")
     let shown = reduce_action(mut s, ActionInput { action: "toggle_show_unbudgeted" })
     assert shown.html.contains("Travel")
+
+    // Account customization sheet emits PATCH /api/v1/accounts/{id}
+    let _ = reduce_action(mut s, ActionInput { action: "navigate", path: "/accounts" })
+    let _ = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "accounts",
+        ok: true,
+        payload: "{\"total_assets_cents\":100000,\"total_liabilities_cents\":0,\"net_worth_cents\":100000,\"accounts\":[{\"id\":7,\"institution_name\":\"Chase\",\"name\":\"TOTAL CHECKING\",\"display_name\":\"TOTAL CHECKING\",\"account_type\":\"checking\",\"current_balance_cents\":100000,\"include_in_net_worth\":true,\"is_hidden\":false,\"is_closed\":false,\"transaction_count\":3,\"snapshot_count\":1}]}",
+    })
+    let ae = reduce_action(mut s, ActionInput { action: "open_acct_edit", tx_id: 7 })
+    assert ae.html.contains("Edit account")
+    assert ae.html.contains("TOTAL CHECKING")
+    let _ = reduce_action(mut s, ActionInput { action: "acct_edit_name", value: "Primary Checking" })
+    let saved_acct = reduce_action(mut s, ActionInput { action: "save_acct_edit" })
+    assert saved_acct.requests.len() == 1
+    assert saved_acct.requests[0].method == "PATCH"
+    assert saved_acct.requests[0].path == "/api/v1/accounts/7"
+    assert saved_acct.requests[0].body.contains("Primary Checking")
+
+    // Web SimpleFIN connect & disconnect actions in Settings
+    let _ = reduce_action(mut s, ActionInput { action: "navigate", path: "/settings" })
+    let _ = reduce_action(mut s, ActionInput { action: "sf_token_input", value: "https://u:p@beta-bridge.simplefin.org/simplefin" })
+    let sf_req = reduce_action(mut s, ActionInput { action: "connect_simplefin" })
+    assert sf_req.requests.len() == 1
+    assert sf_req.requests[0].method == "POST"
+    assert sf_req.requests[0].path == "/api/v1/sync/simplefin/connect"
+    let _ = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "sf_connect",
+        ok: true,
+        payload: "{\"connected\":true,\"source\":\"saved\"}",
+    })
+    let sf_disc = reduce_action(mut s, ActionInput { action: "disconnect_simplefin" })
+    assert sf_disc.requests.len() == 1
+    assert sf_disc.requests[0].method == "DELETE"
+    assert sf_disc.requests[0].path == "/api/v1/sync/simplefin"
+
+    // Institution rename modal in Settings emits PATCH /api/v1/institutions/{id}
+    let _ = reduce_action(mut s, ActionInput {
+        action: "response",
+        kind: "sync_status",
+        ok: true,
+        payload: "{\"simplefin_configured\":true,\"simplefin_source\":\"saved\",\"institutions\":[{\"id\":9,\"provider\":\"simplefin\",\"name\":\"JPMORGAN CHASE BANK NA\",\"original_name\":\"JPMORGAN CHASE BANK NA\",\"domain\":\"chase.com\",\"status\":\"healthy\",\"last_synced_at\":1798502400,\"last_error\":\"\",\"account_count\":2}],\"recent_runs\":[]}",
+    })
+    let ie = reduce_action(mut s, ActionInput { action: "open_inst_edit", tx_id: 9 })
+    assert ie.html.contains("Edit institution")
+    assert ie.html.contains("JPMORGAN CHASE BANK NA")
+    let _ = reduce_action(mut s, ActionInput { action: "inst_edit_name", value: "Chase" })
+    let saved_inst = reduce_action(mut s, ActionInput { action: "save_inst_edit" })
+    assert saved_inst.requests.len() == 1
+    assert saved_inst.requests[0].method == "PATCH"
+    assert saved_inst.requests[0].path == "/api/v1/institutions/9"
+    assert saved_inst.requests[0].body.contains("Chase")
 }

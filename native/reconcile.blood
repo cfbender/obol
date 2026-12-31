@@ -91,11 +91,17 @@ pub struct InstitutionStatus {
     pub id: i64,
     pub provider: str,
     pub name: str,
+    pub original_name: str = "",
     pub domain: str,
     pub status: str,
     pub last_synced_at: i64,
     pub last_error: str,
     pub account_count: i64,
+}
+
+@derive(std.Json)
+pub struct InstitutionPatch {
+    pub display_name: Option<str> = .None,
 }
 
 @derive(std.Json)
@@ -114,6 +120,7 @@ pub struct SyncRunSummary {
 @derive(std.Json)
 pub struct SyncStatusResponse {
     pub simplefin_configured: bool,
+    pub simplefin_source: str = "",
     pub institutions: Vec<InstitutionStatus>,
     pub recent_runs: Vec<SyncRunSummary>,
 }
@@ -884,13 +891,18 @@ pub fn delete_rule(mut db: bsqlite.Database, rule_id: i64) -> bool
     n > 0
 }
 
-pub fn get_sync_status(mut db: bsqlite.Database, simplefin_configured: bool) -> SyncStatusResponse
+pub fn get_sync_status(
+    mut db: bsqlite.Database,
+    simplefin_configured: bool,
+    simplefin_source: str = "",
+) -> SyncStatusResponse
     needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
     let i_rows = db.query(
         r#"
         SELECT
             i.id,
             i.provider,
+            COALESCE(i.display_name, i.name),
             i.name,
             COALESCE(i.domain, ''),
             i.status,
@@ -898,7 +910,7 @@ pub fn get_sync_status(mut db: bsqlite.Database, simplefin_configured: bool) -> 
             COALESCE(i.last_error, ''),
             (SELECT COUNT(*) FROM accounts a WHERE a.institution_id = i.id)
         FROM institutions i
-        ORDER BY i.provider ASC, i.name ASC
+        ORDER BY i.provider ASC, COALESCE(i.display_name, i.name) ASC
         "#,
     )?
     let institutions: Vec<InstitutionStatus> = []
@@ -907,11 +919,12 @@ pub fn get_sync_status(mut db: bsqlite.Database, simplefin_configured: bool) -> 
             id: cell_i64(i_rows, r, 0)?,
             provider: cell_str(i_rows, r, 1)?,
             name: cell_str(i_rows, r, 2)?,
-            domain: cell_str(i_rows, r, 3)?,
-            status: cell_str(i_rows, r, 4)?,
-            last_synced_at: cell_i64(i_rows, r, 5)?,
-            last_error: cell_str(i_rows, r, 6)?,
-            account_count: cell_i64(i_rows, r, 7)?,
+            original_name: cell_str(i_rows, r, 3)?,
+            domain: cell_str(i_rows, r, 4)?,
+            status: cell_str(i_rows, r, 5)?,
+            last_synced_at: cell_i64(i_rows, r, 6)?,
+            last_error: cell_str(i_rows, r, 7)?,
+            account_count: cell_i64(i_rows, r, 8)?,
         })
     }
 
@@ -942,7 +955,85 @@ pub fn get_sync_status(mut db: bsqlite.Database, simplefin_configured: bool) -> 
 
     SyncStatusResponse {
         simplefin_configured,
+        simplefin_source: simplefin_source.clone(),
         institutions: move institutions,
         recent_runs: move recent_runs,
+    }
+}
+
+pub fn get_institution(mut db: bsqlite.Database, inst_id: i64) -> Option<InstitutionStatus>
+    needs { std.sys.Fs } fails { bsqlite.Error, std.Malformed } {
+    let rows = db.query_params(
+        r#"
+        SELECT
+            i.id,
+            i.provider,
+            COALESCE(i.display_name, i.name),
+            i.name,
+            COALESCE(i.domain, ''),
+            i.status,
+            COALESCE(i.last_synced_at, 0),
+            COALESCE(i.last_error, ''),
+            (SELECT COUNT(*) FROM accounts a WHERE a.institution_id = i.id)
+        FROM institutions i
+        WHERE i.id = ?
+        LIMIT 1
+        "#,
+        [bsqlite.OwnedVal.Int(inst_id)],
+    )?
+    if rows.is_empty() { return .None }
+    .Some(InstitutionStatus {
+        id: cell_i64(rows, 0, 0)?,
+        provider: cell_str(rows, 0, 1)?,
+        name: cell_str(rows, 0, 2)?,
+        original_name: cell_str(rows, 0, 3)?,
+        domain: cell_str(rows, 0, 4)?,
+        status: cell_str(rows, 0, 5)?,
+        last_synced_at: cell_i64(rows, 0, 6)?,
+        last_error: cell_str(rows, 0, 7)?,
+        account_count: cell_i64(rows, 0, 8)?,
+    })
+}
+
+pub fn patch_institution(
+    mut db: bsqlite.Database,
+    inst_id: i64,
+    patch: InstitutionPatch,
+) -> InstitutionStatus needs { std.sys.Fs } fails { StoreWriteError } {
+    if inst_id <= 0 { fail StoreWriteError.NotFound }
+    let cur_opt = (try get_institution(mut db, inst_id)).ok() ?? fail StoreWriteError.Db
+    let .Some(cur) = move cur_opt else { fail StoreWriteError.NotFound }
+
+    let next_dn_val = match patch.display_name {
+        .Some(raw_dn) => {
+            let clean_dn = raw_dn.trim()
+            if clean_dn.len() > 120 {
+                fail StoreWriteError.Invalid("institution display name is too long")
+            }
+            if clean_dn.is_empty() {
+                bsqlite.OwnedVal.Null
+            } else {
+                bsqlite.OwnedVal.text(clean_dn)
+            }
+        }
+        .None => {
+            if cur.name == cur.original_name {
+                bsqlite.OwnedVal.Null
+            } else {
+                bsqlite.OwnedVal.text(cur.name)
+            }
+        }
+    }
+
+    let upd = try db.exec_params(
+        "UPDATE institutions SET display_name = ? WHERE id = ?",
+        [move next_dn_val, bsqlite.OwnedVal.Int(inst_id)],
+    )
+    if upd.is_err() { fail StoreWriteError.Db }
+
+    let refreshed = (try get_institution(mut db, inst_id)).ok() ?? fail StoreWriteError.Db
+    match move refreshed {
+        .Some(inst) => move inst
+        .None => fail StoreWriteError.NotFound
     }
 }

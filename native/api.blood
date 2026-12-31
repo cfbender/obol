@@ -16,6 +16,21 @@ pub struct SyncRunRequest {
 }
 
 @derive(std.Json)
+pub struct SimpleFinConnectRequest {
+    pub setup_token: str = "",
+    pub access_url: str = "",
+    pub sync_now: bool = true,
+    pub days: i64 = 60,
+}
+
+@derive(std.Json)
+pub struct SimpleFinConnectResponse {
+    pub connected: bool = false,
+    pub source: str = "",
+    pub sync: Option<SyncReport> = .None,
+}
+
+@derive(std.Json)
 pub struct PaypalImportRequest {
     pub csv: str = "",
     pub account_name: str = "PayPal",
@@ -278,6 +293,10 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
         b.add(.Patch, "/api/v1/categories/{id}", 43)?
         b.add(.Post, "/api/v1/transactions/bulk", 44)?
         b.add(.Post, "/api/v1/transactions", 45)?
+        b.add(.Patch, "/api/v1/accounts/{id}", 46)?
+        b.add(.Post, "/api/v1/sync/simplefin/connect", 47)?
+        b.add(.Delete, "/api/v1/sync/simplefin", 48)?
+        b.add(.Patch, "/api/v1/institutions/{id}", 49)?
     }
 
     fn handle(mut req: http.Request) -> http.Response {
@@ -352,16 +371,17 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
             }
         }
         if route_id == 20u32 {
-            let configured = !cfg.simplefin_url_file.is_empty() && (try std.sys.Fs.lstat(cfg.simplefin_url_file)).is_ok()
-            let res: Option<SyncStatusResponse> = try get_sync_status(mut db, configured)
+            let (sf_path, sf_src) = resolve_simplefin_url_file(cfg.db_path, cfg.simplefin_url_file)
+            let res: Option<SyncStatusResponse> = try get_sync_status(mut db, !sf_path.is_empty(), sf_src)
             return match res {
                 .Some(v) => http.Response.json(200, v)
                 .None => http.Response.json(500, ApiError { error: "failed to load sync status" })
             }
         }
         if route_id == 21u32 {
-            if cfg.simplefin_url_file.is_empty() {
-                return http.Response.json(400, ApiError { error: "SimpleFIN Access URL file is not configured; start obol serve with --simplefin-url-file" })
+            let (sf_path, _) = resolve_simplefin_url_file(cfg.db_path, cfg.simplefin_url_file)
+            if sf_path.is_empty() {
+                return http.Response.json(400, ApiError { error: "SimpleFIN is not connected yet; add a setup token in Settings" })
             }
             let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
             let days: i64 = if !raw_body.trim().is_empty() {
@@ -369,7 +389,7 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
             } else {
                 30
             }
-            return match sync_simplefin_from_file(mut db, cfg.simplefin_url_file, days, now_s, "", false) {
+            return match sync_simplefin_from_file(mut db, sf_path, days, now_s, "", false) {
                 .Ok(rep) => {
                     let ai_opt: Option<AiSettingsResponse> = try get_ai_settings(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key)
                     if ai_opt is .Some(ai) {
@@ -668,6 +688,110 @@ pub layer ObolApp(cfg: ServerConfig): http.App needs { OpenSSL, std.sys.Fs, std.
                 .Err(err) => write_error_response(move err)
             }
         }
+        if route_id == 46u32 {
+            let id_str = req.param(0) ?? ""
+            let .Some(acct_id) = (try std.num.parse_i64(id_str)).ok() else {
+                return http.Response.json(400, ApiError { error: "invalid account id" })
+            }
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<AccountPatch>(raw_body)
+            let .Ok(patch) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid account patch json" })
+            }
+            let updated = try patch_account(mut db, acct_id, patch)
+            return match move updated {
+                .Ok(a) => http.Response.json(200, a)
+                .Err(err) => write_error_response(move err)
+            }
+        }
+        if route_id == 47u32 {
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<SimpleFinConnectRequest>(raw_body)
+            let .Ok(inp) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid SimpleFIN connect payload" })
+            }
+            let out_path = default_simplefin_url_path(cfg.db_path)
+            if out_path.is_empty() {
+                return http.Response.json(400, ApiError { error: "cannot store SimpleFIN secret for an in-memory database" })
+            }
+            let raw_url = inp.access_url.trim()
+            let raw_tok = inp.setup_token.trim()
+            defer { std.text.zeroize(mut raw_url) }
+            defer { std.text.zeroize(mut raw_tok) }
+
+            let save_res: Result<(), str> = if !raw_url.is_empty() {
+                save_simplefin_access_url(raw_url, out_path)
+            } else if raw_tok.starts_with("https://") {
+                save_simplefin_access_url(raw_tok, out_path)
+            } else if !raw_tok.is_empty() {
+                claim_simplefin_token(raw_tok, out_path, "", false)
+            } else {
+                .Err("provide a SimpleFIN Setup Token or Access URL")
+            }
+            if save_res is .Err(msg) {
+                return http.Response.json(400, ApiError { error: move msg })
+            }
+
+            if !inp.sync_now {
+                return http.Response.json(200, SimpleFinConnectResponse {
+                    connected: true,
+                    source: "saved",
+                    sync: .None,
+                })
+            }
+            let days = if inp.days < 1 { 60 } else if inp.days > 365 { 365 } else { inp.days }
+            return match sync_simplefin_from_file(mut db, out_path, days, now_s, "", false) {
+                .Ok(rep) => {
+                    let ai_opt: Option<AiSettingsResponse> = try get_ai_settings(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key)
+                    if ai_opt is .Some(ai) {
+                        if ai.auto_categorize_sync && ai.has_api_key && ai.uncategorized_count > 0 {
+                            let _ = categorize_transactions_with_jev(
+                                mut db,
+                                cfg.db_path,
+                                cfg.openrouter_key_file,
+                                cfg.openrouter_env_key,
+                                100,
+                                now_s,
+                                "",
+                                "",
+                                false,
+                            )
+                        }
+                    }
+                    http.Response.json(200, SimpleFinConnectResponse {
+                        connected: true,
+                        source: "saved",
+                        sync: .Some(move rep),
+                    })
+                }
+                .Err(msg) => http.Response.json(502, ApiError { error: "Connected SimpleFIN, but initial sync failed: $msg" })
+            }
+        }
+        if route_id == 48u32 {
+            let _ = disconnect_simplefin_web(cfg.db_path)
+            let (sf_path, sf_src) = resolve_simplefin_url_file(cfg.db_path, cfg.simplefin_url_file)
+            let res: Option<SyncStatusResponse> = try get_sync_status(mut db, !sf_path.is_empty(), sf_src)
+            return match res {
+                .Some(v) => http.Response.json(200, v)
+                .None => http.Response.json(500, ApiError { error: "failed to load sync status" })
+            }
+        }
+        if route_id == 49u32 {
+            let id_str = req.param(0) ?? ""
+            let .Some(inst_id) = (try std.num.parse_i64(id_str)).ok() else {
+                return http.Response.json(400, ApiError { error: "invalid institution id" })
+            }
+            let raw_body = std.text.from_utf8_slice(req.body_bytes()) ?? ""
+            let parsed = try std.json.decode<InstitutionPatch>(raw_body)
+            let .Ok(patch) = move parsed else {
+                return http.Response.json(400, ApiError { error: "invalid institution patch json" })
+            }
+            let updated = try patch_institution(mut db, inst_id, patch)
+            return match move updated {
+                .Ok(inst) => http.Response.json(200, inst)
+                .Err(err) => write_error_response(move err)
+            }
+        }
 
         let query = std.text.from_utf8_slice(req.query()) ?? ""
         route_get(mut db, path, query)
@@ -692,14 +816,15 @@ priv fn periodic_sync_loop(
 ) needs { OpenSSL, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
     let interval_ns = interval_hours * 3600u64 * 1000000000u64
     while stop.recv_timeout(interval_ns) is .Err(.Timeout) {
-        if (try std.sys.Fs.lstat(cfg.simplefin_url_file)).is_err() {
+        let (sf_path, _) = resolve_simplefin_url_file(cfg.db_path, cfg.simplefin_url_file)
+        if sf_path.is_empty() {
             continue
         }
         let now_s = std.sys.Clock.wall().ns / 1000000000
         let opened = try open_db(cfg.db_path, now_s)
         let .Ok(db) = move opened else { continue }
         defer db.close()
-        match sync_simplefin_from_file(mut db, cfg.simplefin_url_file, 30, now_s, "", false) {
+        match sync_simplefin_from_file(mut db, sf_path, 30, now_s, "", false) {
             .Ok(rep) => {
                 std.sys.Stdio.eprintln("SimpleFIN scheduled sync (${rep.status}): accounts=${rep.accounts_seen} added=${rep.tx_added} updated=${rep.tx_updated}")
                 let ai_opt: Option<AiSettingsResponse> = try get_ai_settings(mut db, cfg.db_path, cfg.openrouter_key_file, cfg.openrouter_env_key)
@@ -763,7 +888,7 @@ pub fn run_server(
         },
     }
 
-    if !cfg_in.simplefin_url_file.is_empty() && sync_interval_hours > 0u64 {
+    if sync_interval_hours > 0u64 {
         std.sys.Stdio.write_out("SimpleFIN background sync enabled every ${sync_interval_hours}h\n")?
         let stop = std.sync.Channel.new<bool>(1)
         let exit_code = scope {

@@ -67,7 +67,7 @@ docker compose -f deploy/compose.yaml up -d
 
 - `GET /`, `/accounts`, `/transactions`, `/plan`, `/settings`, `/favicon.svg`, `/assets/*` (Blood Wasm dashboard)
 - `GET /healthz`
-- `GET /api/v1/accounts`
+- `GET /api/v1/accounts`, `PATCH /api/v1/accounts/{id}` (customize `display_name`, `account_type`, `include_in_net_worth`, `is_hidden`, `is_closed`; mutations require `X-Obol-Client: web`)
 - `GET /api/v1/categories`, `POST /api/v1/categories`, `PATCH /api/v1/categories/{id}` (category emoji icons and custom categories; mutations require `X-Obol-Client: web`)
 - `GET /api/v1/transactions` (`account_id`, `category_id`, `from`, `to`, `q`, `needs_review`, `include_hidden`, `sort`, `limit`, `offset`)
 - `POST /api/v1/transactions` (`account_id`, `date`, `amount_cents`, `merchant_name`, `category_id`, `notes`; requires `X-Obol-Client: web`)
@@ -79,8 +79,9 @@ docker compose -f deploy/compose.yaml up -d
 - `GET /api/v1/budgets` (`month=YYYY-MM`), `PUT /api/v1/budgets/{month}/{category_id}` (planned amount + rollover toggle; requires `X-Obol-Client: web`)
 - `GET /api/v1/recurring`, `POST /api/v1/recurring`, `POST /api/v1/recurring/detect`, `DELETE /api/v1/recurring/{id}` (mutations require `X-Obol-Client: web`)
 - `GET /api/v1/holdings`, `POST /api/v1/holdings`, `DELETE /api/v1/holdings/{id}` (mutations require `X-Obol-Client: web`)
-- `GET /api/v1/sync/status` (institution health, `needs_reauth` alerts, recent sync runs)
-- `POST /api/v1/sync/run` (`{ "days": 30 }`; requires `X-Obol-Client: web`)
+- `GET /api/v1/sync/status`, `PATCH /api/v1/institutions/{id}` (institution health, `needs_reauth` alerts, custom institution `display_name`, recent sync runs, and active SimpleFIN source; mutations require `X-Obol-Client: web`)
+- `POST /api/v1/sync/simplefin/connect`, `DELETE /api/v1/sync/simplefin` (claim a SimpleFIN Setup Token or save an Access URL from Settings with `0600` permissions alongside the DB; requires `X-Obol-Client: web`)
+- `POST /api/v1/sync/run` (`{ "days": 30 }`; uses web-saved SimpleFIN credentials or `--simplefin-url-file`; requires `X-Obol-Client: web`)
 - `POST /api/v1/imports/monarch/transactions` (`{ "csv": "..." }`; requires `X-Obol-Client: web`)
 - `POST /api/v1/imports/monarch/balances` (`{ "csv": "...", "account_name": "", "negate": false }`; requires `X-Obol-Client: web`)
 - `POST /api/v1/imports/paypal` (`{ "csv": "...", "account_name": "PayPal" }`; requires `X-Obol-Client: web`)

@@ -43,9 +43,10 @@ test "schema enforces migrations checks foreign keys and partial unique index" {
         defer db.close()
 
         let mig = db.query("SELECT version FROM schema_migrations ORDER BY version ASC")?
-        assert mig.len() == 2
+        assert mig.len() == 3
         assert cell_i64(mig, 0, 0)? == 1
-        assert cell_i64(mig, 1, 0)? == SCHEMA_VERSION
+        assert cell_i64(mig, 1, 0)? == 2
+        assert cell_i64(mig, 2, 0)? == SCHEMA_VERSION
 
         // Invalid account type violates CHECK constraint
         assert (try db.exec(
@@ -1180,6 +1181,149 @@ test "category emoji defaults custom icon patch and bulk transaction edit" {
             assert sorted.transactions[0].amount_cents == -9900
             assert sorted.transactions[1].amount_cents == -2553
             assert sorted.transactions[2].amount_cents == -1883
+
+            // Customize account display_name and account_type via PATCH /api/v1/accounts/{id}
+            let ap = http.call(
+                .Patch,
+                "/api/v1/accounts/$acct_id",
+                hdrs,
+                std.json.encode(AccountPatch {
+                    display_name: .Some("Sapphire Reserve Personal"),
+                    account_type: .Some("credit"),
+                }),
+            )
+            assert ap.status == 200
+            let ap_acct = std.json.decode<AccountSummary>(std.text.from_utf8_slice(ap.body.as_bytes())?)?
+            assert ap_acct.name == "Chase"
+            assert ap_acct.display_name == "Sapphire Reserve Personal"
+            assert ap_acct.account_type == "credit"
+
+            // Transactions reflect customized display_name while bank name stays intact
+            let txs_renamed = http.call(.Get, "/api/v1/transactions")
+            let renamed_body = std.text.from_utf8_slice(txs_renamed.body.as_bytes())?
+            assert renamed_body.contains("\"account_name\":\"Sapphire Reserve Personal\"")
+
+            // Clearing display_name restores original bank name
+            let ap_reset = http.call(
+                .Patch,
+                "/api/v1/accounts/$acct_id",
+                hdrs,
+                std.json.encode(AccountPatch { display_name: .Some("") }),
+            )
+            assert ap_reset.status == 200
+            let reset_acct = std.json.decode<AccountSummary>(std.text.from_utf8_slice(ap_reset.body.as_bytes())?)?
+            assert reset_acct.display_name == "Chase"
+
+            // Web SimpleFIN connect (saving Access URL) + status + disconnect lifecycle
+            let sf_path = default_simplefin_url_path(db_path)
+            defer { let _ = try std.sys.Fs.remove(sf_path) }
+            let conn = http.call(
+                .Post,
+                "/api/v1/sync/simplefin/connect",
+                hdrs,
+                std.json.encode(SimpleFinConnectRequest {
+                    setup_token: "https://user:pass@beta-bridge.simplefin.org/simplefin",
+                    sync_now: false,
+                }),
+            )
+            assert conn.status == 200
+            let conn_body = std.text.from_utf8_slice(conn.body.as_bytes())?
+            assert conn_body.contains("\"connected\":true")
+            assert conn_body.contains("\"source\":\"saved\"")
+
+            let st1 = http.call(.Get, "/api/v1/sync/status")
+            let st1_body = std.text.from_utf8_slice(st1.body.as_bytes())?
+            assert st1_body.contains("\"simplefin_configured\":true")
+            assert st1_body.contains("\"simplefin_source\":\"saved\"")
+
+            let disc = http.call(.Delete, "/api/v1/sync/simplefin", hdrs, "")
+            assert disc.status == 200
+            let disc_body = std.text.from_utf8_slice(disc.body.as_bytes())?
+            assert disc_body.contains("\"simplefin_configured\":false")
+
+            // Institution customization via PATCH /api/v1/institutions/{id} survives subsequent sync & updates Accounts
+            {
+                let db2 = open_db(db_path, now_s)?
+                defer db2.close()
+                let _ = reconcile_batch(
+                    mut db2,
+                    SyncBatch {
+                        provider: "simplefin",
+                        accounts: [SyncAccount {
+                            external_id: "sf-chase-1",
+                            institution_external_id: "chase-org",
+                            institution_name: "JPMORGAN CHASE BANK NA",
+                            institution_domain: "chase.com",
+                            name: "Chase",
+                            account_type: "credit",
+                            currency: "USD",
+                            balance_cents: .Some(-12345),
+                            balance_date: "2026-12-26",
+                        }],
+                    },
+                    now_s,
+                )?
+            }
+            let st_inst = http.call(.Get, "/api/v1/sync/status")
+            let st_parsed = std.json.decode<SyncStatusResponse>(std.text.from_utf8_slice(st_inst.body.as_bytes())?)?
+            assert st_parsed.institutions.len() == 1u64
+            let inst_id = st_parsed.institutions[0].id
+            assert st_parsed.institutions[0].name == "JPMORGAN CHASE BANK NA"
+
+            let ip = http.call(
+                .Patch,
+                "/api/v1/institutions/$inst_id",
+                hdrs,
+                std.json.encode(InstitutionPatch { display_name: .Some("Chase") }),
+            )
+            assert ip.status == 200
+            let ip_inst = std.json.decode<InstitutionStatus>(std.text.from_utf8_slice(ip.body.as_bytes())?)?
+            assert ip_inst.name == "Chase"
+            assert ip_inst.original_name == "JPMORGAN CHASE BANK NA"
+
+            // Accounts list exposes custom institution display_name
+            let accts_after = http.call(.Get, "/api/v1/accounts")
+            let accts_body = std.text.from_utf8_slice(accts_after.body.as_bytes())?
+            assert accts_body.contains("\"institution_name\":\"Chase\"")
+
+            // Re-syncing preserves custom display_name even when provider sends raw name again
+            {
+                let db3 = open_db(db_path, now_s + 60)?
+                defer db3.close()
+                let _ = reconcile_batch(
+                    mut db3,
+                    SyncBatch {
+                        provider: "simplefin",
+                        accounts: [SyncAccount {
+                            external_id: "sf-chase-1",
+                            institution_external_id: "chase-org",
+                            institution_name: "JPMORGAN CHASE BANK NA",
+                            institution_domain: "chase.com",
+                            name: "Chase",
+                            account_type: "credit",
+                            currency: "USD",
+                            balance_cents: .Some(-12345),
+                            balance_date: "2026-12-26",
+                        }],
+                    },
+                    now_s + 60,
+                )?
+            }
+            let st_after = http.call(.Get, "/api/v1/sync/status")
+            let st_after_parsed = std.json.decode<SyncStatusResponse>(std.text.from_utf8_slice(st_after.body.as_bytes())?)?
+            assert st_after_parsed.institutions[0].name == "Chase"
+            assert st_after_parsed.institutions[0].original_name == "JPMORGAN CHASE BANK NA"
+
+            // Clearing display_name restores provider name
+            let ip_reset = http.call(
+                .Patch,
+                "/api/v1/institutions/$inst_id",
+                hdrs,
+                std.json.encode(InstitutionPatch { display_name: .Some("") }),
+            )
+            assert ip_reset.status == 200
+            let reset_inst = std.json.decode<InstitutionStatus>(std.text.from_utf8_slice(ip_reset.body.as_bytes())?)?
+            assert reset_inst.name == "JPMORGAN CHASE BANK NA"
         }
         }
     }
