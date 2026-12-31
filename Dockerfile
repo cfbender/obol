@@ -24,7 +24,7 @@ COPY native/*.blood ./native/
 RUN blood check --all-errors && blood lint && blood build obol.main --release -o /src/obol
 
 FROM build AS tests
-RUN blood test --release
+RUN rm -rf /root/.cache/blood/v1/ws && blood test --release
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get update && apt-get install -y --no-install-recommends \

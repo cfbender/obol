@@ -811,15 +811,25 @@ test "http monarch import endpoints and favicon route work" {
     provide { std.sys.Host } {
         let now_s: i64 = 1798502400
         let db_path = "/tmp/obol_monarch_http_test.db"
+        let static_dir = "/tmp/obol_static_http_test"
+        let fav_path = "/tmp/obol_static_http_test/favicon.svg"
+        let idx_path = "/tmp/obol_static_http_test/index.html"
         let _ = try std.sys.Fs.remove(db_path)
-        defer { let _ = try std.sys.Fs.remove(db_path) }
+        let _ = try std.sys.Fs.create_dir(static_dir)
+        std.sys.Fs.write_atomic(fav_path, std.bytes.of_str("<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>"))?
+        std.sys.Fs.write_atomic(idx_path, std.bytes.of_str("<!doctype html><title>Obol</title>"))?
+        defer {
+            let _ = try std.sys.Fs.remove(db_path)
+            let _ = try std.sys.Fs.remove(fav_path)
+            let _ = try std.sys.Fs.remove(idx_path)
+        }
         {
             let db = open_db(db_path, now_s)?
             db.close()
         }
 
         provide { OpenSSL } {
-        provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: "./wasm" }) } {
+        provide { ObolApp(ServerConfig { db_path: db_path.clone(), allowed_origin: "http://127.0.0.1:8080", static_dir: static_dir.clone() }) } {
             let fav = http.call(.Get, "/favicon.svg")
             assert fav.status == 200
             let fav_body = std.text.from_utf8_slice(fav.body.as_bytes())?
